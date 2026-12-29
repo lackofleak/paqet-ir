@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-label="paqet-ir CLI preview showing list and status output">
+  <defs>
+    <clipPath id="termClip">
+      <rect x="0" y="0" width="960" height="420" rx="12"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#termClip)">
+    <!-- Terminal body -->
+    <rect width="960" height="420" fill="#0D1117"/>
+
+    <!-- Window titlebar -->
+    <rect width="960" height="36" fill="#161B22"/>
+    <line x1="0" y1="36" x2="960" y2="36" stroke="#262C36" stroke-width="1"/>
+
+    <!-- Traffic lights -->
+    <circle cx="20" cy="18" r="5.5" fill="#FF5F56"/>
+    <circle cx="38" cy="18" r="5.5" fill="#FFBD2E"/>
+    <circle cx="56" cy="18" r="5.5" fill="#27C93F"/>
+
+    <!-- Window title -->
+    <text x="480" y="22" text-anchor="middle" fill="#8B949E" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12">root@iran-relay: ~  —  paqet-ir</text>
+
+    <!-- Subtle orange badge on right of titlebar -->
+    <rect x="868" y="9" width="76" height="18" rx="4" fill="#241914" stroke="#F25C19" stroke-opacity="0.55" stroke-width="1"/>
+    <text x="906" y="21.5" text-anchor="middle" fill="#F25C19" font-family="'SFMono-Regular', Consolas, monospace" font-size="10" font-weight="700">RST: 0 OK</text>
+
+    <!-- Terminal content -->
+    <g font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.8" xml:space="preserve">
+      <!-- Command 1: paqet-ir list -->
+      <text x="20" y="60"><tspan fill="#F25C19" font-weight="700">root@iran-relay</tspan><tspan fill="#8B949E">:~# </tspan><tspan fill="#F5F5F5" font-weight="600">sudo paqet-ir list</tspan></text>
+
+      <!-- Table header -->
+      <text x="20" y="80" fill="#8B949E" font-weight="700">INSTANCE  ROLE  PROFILE   STEALTH              MODE/PREFER  TUNNEL_PORT  BRIDGE        SYSTEMD_STATE  ACTIVE_FAMILY  SESSIONS  RST_LEAKS</text>
+      <!-- Row 1 -->
+      <text x="20" y="97"><tspan fill="#F5F5F5" font-weight="600">edge-eu </tspan><tspan fill="#C9D1D9">  iran  balanced  </tspan><tspan fill="#38BDF8">auto(tls13_real)   </tspan><tspan fill="#C9D1D9">  dual-v6      9443         18001-&gt;28001  </tspan><tspan fill="#22C55E" font-weight="600">active       </tspan><tspan fill="#C9D1D9">  ipv6           2         </tspan><tspan fill="#22C55E" font-weight="700">0</tspan></text>
+      <!-- Row 2 -->
+      <text x="20" y="114"><tspan fill="#F5F5F5" font-weight="600">edge-alt</tspan><tspan fill="#C9D1D9">  iran  eco       </tspan><tspan fill="#F59E0B">auto(stateless_psk)</tspan><tspan fill="#C9D1D9">  dual-v4      9444         18002-&gt;28002  </tspan><tspan fill="#22C55E" font-weight="600">active       </tspan><tspan fill="#C9D1D9">  ipv4           </tspan><tspan fill="#F59E0B">0 (idle)</tspan><tspan fill="#C9D1D9">  </tspan><tspan fill="#22C55E" font-weight="700">0</tspan></text>
+
+      <!-- Subtle separator -->
+      <line x1="20" y1="129" x2="940" y2="129" stroke="#1F2633" stroke-width="1"/>
+
+      <!-- Command 2: paqet-ir status edge-eu -->
+      <text x="20" y="150"><tspan fill="#F25C19" font-weight="700">root@iran-relay</tspan><tspan fill="#8B949E">:~# </tspan><tspan fill="#F5F5F5" font-weight="600">sudo paqet-ir status edge-eu</tspan></text>
+
+      <!-- Status output lines matching FormatStatusText in internal/manage/manage.go -->
+      <text x="20" y="170"><tspan fill="#8B949E">Instance:      </tspan><tspan fill="#F5F5F5" font-weight="600">edge-eu</tspan><tspan fill="#C9D1D9"> (iran)</tspan></text>
+      <text x="20" y="186"><tspan fill="#8B949E">Config:        </tspan><tspan fill="#C9D1D9">/etc/paqet-ir/edge-eu.yaml</tspan></text>
+      <text x="20" y="202"><tspan fill="#8B949E">Systemd:       </tspan><tspan fill="#C9D1D9">paqet-ir@edge-eu.service (</tspan><tspan fill="#22C55E" font-weight="600">active</tspan><tspan fill="#C9D1D9">)</tspan></text>
+      <text x="20" y="218"><tspan fill="#8B949E">Profile:       </tspan><tspan fill="#F5F5F5">balanced</tspan><tspan fill="#8B949E"> | Stealth: </tspan><tspan fill="#38BDF8">auto</tspan><tspan fill="#8B949E"> | Mode: </tspan><tspan fill="#C9D1D9">dual-v6</tspan><tspan fill="#8B949E"> | Tunnel Port: </tspan><tspan fill="#C9D1D9">9443</tspan></text>
+      <text x="20" y="234"><tspan fill="#8B949E">Health:        </tspan><tspan fill="#22C55E" font-weight="700">OK</tspan><tspan fill="#8B949E"> | RST Canary OK: </tspan><tspan fill="#22C55E" font-weight="600">true</tspan><tspan fill="#8B949E"> | RST Leaks: </tspan><tspan fill="#22C55E" font-weight="700">0</tspan></text>
+      <text x="20" y="250"><tspan fill="#8B949E">Active Stealth: </tspan><tspan fill="#38BDF8" font-weight="600">tls13_real</tspan><tspan fill="#8B949E"> | Active Family: </tspan><tspan fill="#F5F5F5">ipv6</tspan><tspan fill="#8B949E"> | Failover: </tspan><tspan fill="#22C55E">preferred_active</tspan><tspan fill="#8B949E"> | Idle Sleeping: </tspan><tspan fill="#C9D1D9">false</tspan></text>
+      <text x="20" y="266"><tspan fill="#8B949E">Streams:       </tspan><tspan fill="#F5F5F5">14</tspan><tspan fill="#8B949E"> | Rotations: </tspan><tspan fill="#C9D1D9">3</tspan><tspan fill="#8B949E"> | Sessions: </tspan><tspan fill="#F5F5F5">2</tspan></text>
+      <text x="20" y="282"><tspan fill="#8B949E">Interface:     </tspan><tspan fill="#C9D1D9">eth0 (MAC: 02:00:5e:10:00:10)</tspan></text>
+      <text x="20" y="298"><tspan fill="#8B949E">  IPv4:        </tspan><tspan fill="#C9D1D9">203.0.113.10 via 203.0.113.1 (02:00:5e:10:00:01) on eth0</tspan></text>
+      <text x="20" y="314"><tspan fill="#8B949E">  IPv6:        </tspan><tspan fill="#C9D1D9">2001:db8:1::10 via fe80::1 (02:00:5e:10:00:01) on eth0</tspan></text>
+
+      <!-- Active Sessions section -->
+      <text x="20" y="338" fill="#F25C19" font-weight="700">Active Sessions:</text>
+      <text x="20" y="356" fill="#8B949E" font-weight="700">  ID      FAMILY  LOCAL                   REMOTE                 AGE      STREAMS  RTT   TX         RX        DRAIN</text>
+      <text x="20" y="373"><tspan fill="#F5F5F5">  sess-1</tspan><tspan fill="#38BDF8">  ipv6  </tspan><tspan fill="#C9D1D9">  [2001:db8:1::10]:48214  [2001:db8:2::20]:9443  18m 42s  9        84ms  412.6 MiB  1.84 GiB  false</tspan></text>
+      <text x="20" y="390"><tspan fill="#F5F5F5">  sess-2</tspan><tspan fill="#A5B0BE">  ipv4  </tspan><tspan fill="#C9D1D9">  203.0.113.10:51902      198.51.100.20:9443     11m 5s   5        81ms  198.3 MiB  912.4 MiB false</tspan></text>
+    </g>
+
+    <!-- Outer border -->
+    <rect x="0.5" y="0.5" width="959" height="419" rx="11.5" fill="none" stroke="#30363D" stroke-width="1"/>
+  </g>
+</svg>

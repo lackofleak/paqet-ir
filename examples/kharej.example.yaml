@@ -1,0 +1,105 @@
+# =============================================================================
+# paqet-ir — Foreign (Kharej / Exit Node) Example Configuration
+# =============================================================================
+# Copy to /etc/paqet-ir/<instance>.yaml (chmod 0600, root:root) and replace
+# all placeholder values before starting the service.
+#
+# Documentation placeholders used below (RFC 5737 / RFC 3849 / RFC 2606):
+#   Iran server    : 203.0.113.10  / 2001:db8:1::10
+#   Foreign server : 198.51.100.20 / 2001:db8:2::20
+#   TLS SNI domain : tunnel.example.com
+# =============================================================================
+
+role: "kharej"
+instance: "edge-eu"             # Unique slug ^[a-z0-9][a-z0-9_-]{0,31}$ (isolates systemd unit & nftables table)
+
+network:
+  interface: "auto"             # "auto" discovers default-route NIC(s) via netlink (kernel 7.0 nhid safe)
+  mode: "dual"                  # "dual" (IPv6 + IPv4) | "ipv6" | "ipv4"
+  prefer_ipv6: true
+  local_ipv4: "auto"            # "auto" or explicit static public IPv4 (e.g. "198.51.100.20")
+  local_ipv6: "auto"            # "auto" or explicit static public IPv6 (e.g. "2001:db8:2::20")
+  peer_ipv4: "203.0.113.10"     # Iran relay server static public IPv4
+  peer_ipv6: "2001:db8:1::10"   # Iran relay server static public IPv6 (omit if mode: "ipv4")
+  tunnel_port: 9443             # Unoccupied TCP port — must match Iran network.tunnel_port
+  # ipv6_rotation_cidr: "2001:db8:1::/64"  # Optional: only if Iran node rotates source IPs inside a /64 prefix
+  mtu_ipv4: 1320
+  mtu_ipv6: 1200
+  failover:
+    probe_interval: "5s"
+    down_threshold: 3
+    recover_cooldown: "60s"
+
+stealth:
+  # Wire stealth mode:
+  #   "auto"          — accepts BOTH tls13_real and stateless_psk (X25519 PFS) on the same tunnel_port
+  #   "tls13_real"    — real TLS 1.3 handshake + masked SessionID auth + active-prober decoy fallback
+  #   "stateless_psk" — zero-SYN, zero-ClientHello survival mode (silent drop on unauthenticated probes)
+  mode: "auto"
+  sni: "tunnel.example.com"     # Must match CN/SAN in cert_file (optional in pure stateless_psk)
+  utls_fingerprint: "chrome"
+
+  # 32-byte Pre-Shared Key (64-char hex or base64) — MUST match Iran stealth.psk
+  # Generate once with: openssl rand -hex 32
+  psk: "PLACEHOLDER_GENERATE_WITH_OPENSSL"
+
+  replay_window_sec: 60
+
+  # Point cert_file & key_file to ANY valid PEM certificate for your domain
+  # (hot-reloaded automatically upon renewal via CertReloader; required for tls13_real / auto):
+  #   - Certbot / Let's Encrypt : /etc/letsencrypt/live/tunnel.example.com/fullchain.pem  &  privkey.pem
+  #   - Caddy                   : /var/lib/caddy/.local/share/caddy/certificates/.../tunnel.example.com.crt  &  .key
+  #   - acme.sh                 : /root/.acme.sh/tunnel.example.com_ecc/fullchain.cer  &  tunnel.example.com.key
+  #   - Nginx / custom PEM      : /etc/ssl/certs/tunnel.example.com.pem  &  /etc/ssl/private/tunnel.example.com.key
+  cert_file: "/etc/letsencrypt/live/tunnel.example.com/fullchain.pem"
+  key_file: "/etc/letsencrypt/live/tunnel.example.com/privkey.pem"
+
+  # Optional local HTTPS decoy server (e.g., Nginx or Caddy listening on loopback) to transparently
+  # serve unauthenticated probes/scanners in tls13_real / auto mode:
+  fallback_addr: "127.0.0.1:8443"
+
+  initial_pad_packets: 8
+  pad_min_bytes: 32
+  pad_max_bytes: 256
+  idle:
+    zero_chatter: true
+    idle_close_min: "90s"
+    idle_close_max: "240s"
+    keepalive_min: "15s"
+    keepalive_max: "45s"
+  rst_canary: true              # Fail-closed outbound RST-leak detector (keep true)
+
+pool:
+  sessions: 2
+  rotate_min_duration: "20m"
+  rotate_max_duration: "45m"
+  rotate_max_bytes: 536870912
+
+transport:
+  # Must match Iran transport.profile when using FEC profiles ("gaming" or "rescue").
+  profile: "balanced"           # "eco" | "balanced" | "throughput" | "gaming" | "rescue" | "custom"
+  # Optional explicit KCP overrides (uncomment to customize):
+  # kcp:
+  #   nodelay: 1
+  #   interval: 20
+  #   resend: 2
+  #   nc: 1
+  #   sndwnd: 1024
+  #   rcvwnd: 1024
+  #   data_shards: 0
+  #   parity_shards: 0
+  #   dscp: 0
+  #   ack_nodelay: false
+  #   smux_buf: 4194304
+  #   stream_buf: 1048576
+
+# Fail-closed loopback dial allowlist on Foreign node.
+# Restrict dialing strictly to your local backend service port(s) (Xray, 3x-ui, Marzban,
+# sing-box, SSH, etc.) listening on 127.0.0.1 — never open arbitrary targets.
+allowed_targets:
+  - "127.0.0.1:28001"
+  # - "127.0.0.1:28002"
+
+status:
+  enabled: true
+  listen: "127.0.0.1:19101"     # Loopback ONLY (127.0.0.1 or [::1]); never exposed publicly

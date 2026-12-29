@@ -1,0 +1,57 @@
+# Binaries for programs and plugins
+paqet
+paqet-ir
+paqet-ir-*
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binary & coverage artifacts
+*.test
+*.out
+coverage.*
+*.coverprofile
+profile.cov
+
+# Go workspace files
+go.work
+go.work.sum
+
+# Real configuration files, secrets, certificates, and keys
+*.yaml
+*.yml
+!examples/*.example.yaml
+!configs/*.example.yaml
+!.github/**/*.yml
+!.github/**/*.yaml
+*.key
+*.pem
+*.crt
+*.cer
+*.p12
+.env
+.env.*
+!.env.example
+
+# Temporary logs & packet captures
+*.log
+*.pcap
+*.pcapng
+tmp/
+
+# Build output
+dist/
+
+# Local helper scripts & context exports
+smart-extractor.py
+project-context*.md
+
+# Editor/IDE & OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

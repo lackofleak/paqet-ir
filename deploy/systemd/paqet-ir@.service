@@ -1,0 +1,39 @@
+[Unit]
+Description=paqet-ir stealth tunnel instance (%i)
+Documentation=https://github.com/hanselime/paqet
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/paqet-ir fw apply -c /etc/paqet-ir/%i.yaml
+ExecStart=/usr/local/bin/paqet-ir run -c /etc/paqet-ir/%i.yaml
+ExecStopPost=-/usr/local/bin/paqet-ir fw remove -c /etc/paqet-ir/%i.yaml
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+LimitNOFILE=65536
+StateDirectory=paqet-ir
+StateDirectoryMode=0700
+
+# Least-privilege Linux networking capabilities and filesystem hardening.
+# ProtectHome=read-only allows Kharej instances to read TLS PEM certificates
+# stored under /root (e.g., acme.sh or Caddy) without granting write access to home dirs.
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/run /var/lib/paqet-ir
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictNamespaces=true
+
+[Install]
+WantedBy=multi-user.target

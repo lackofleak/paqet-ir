@@ -1,0 +1,66 @@
+# paqet-ir Iran (Relay Node) Configuration Example (CI-validated schema sample)
+# Documentation IPs (RFC 5737 / RFC 3849) and placeholder values only.
+# For richly annotated deployment templates, see examples/iran.example.yaml.
+
+role: "iran"
+instance: "edge-eu" # Must match the instance slug for systemd & nftables table isolation
+
+network:
+  interface: "auto" # "auto" resolves default-route NIC via netlink, or specify e.g. "eth0"
+  mode: "dual"      # "dual" | "ipv6" | "ipv4"
+  prefer_ipv6: true
+  local_ipv4: "auto"
+  local_ipv6: "auto"
+  peer_ipv4: "198.51.100.20"      # Foreign (kharej) VPS IPv4 (RFC 5737 example)
+  peer_ipv6: "2001:db8:2::20"     # Foreign (kharej) VPS IPv6 (RFC 3849 example)
+  tunnel_port: 9443               # Must match Foreign network.tunnel_port
+  ipv6_rotation_cidr: "2001:db8:1::/64" # Optional: local routable IPv6 /64 for source rotation
+  mtu_ipv4: 1320
+  mtu_ipv6: 1200
+  failover:
+    probe_interval: "5s"
+    down_threshold: 3
+    recover_cooldown: "60s"
+
+stealth:
+  mode: "auto"                    # "tls13_real" | "stateless_psk" | "auto"
+  sni: "tunnel.example.com"       # Must match Foreign certificate SNI (optional in pure stateless_psk)
+  utls_fingerprint: "chrome"      # "chrome" | "firefox" | "safari" | "randomized"
+  # 32-byte key (64-char hex or base64) — REPLACE WITH: openssl rand -hex 32
+  psk: "0000000000000000000000000000000000000000000000000000000000000000"
+  replay_window_sec: 60
+  initial_pad_packets: 8
+  pad_min_bytes: 32
+  pad_max_bytes: 256
+  idle:
+    zero_chatter: true
+    idle_close_min: "90s"
+    idle_close_max: "240s"
+    keepalive_min: "15s"
+    keepalive_max: "45s"
+  rst_canary: true
+
+pool:
+  sessions: 2
+  rotate_min_duration: "20m"
+  rotate_max_duration: "45m"
+  rotate_max_bytes: 536870912 # Optional: 512 MiB per-session rotation threshold (0 disables)
+
+transport:
+  profile: "balanced" # "eco" | "balanced" | "throughput" | "gaming" | "rescue" | "custom"
+
+# Local loopback forwarders on Iran relay (any local proxy/backend connects to listen -> Foreign target)
+forwards:
+  - name: "backend-tcp"
+    protocol: "tcp" # "tcp" (default) | "udp"
+    listen: "127.0.0.1:18001"
+    target: "127.0.0.1:28001"
+  # Optional UDP forwarder example:
+  # - name: "backend-udp"
+  #   protocol: "udp"
+  #   listen: "127.0.0.1:18002"
+  #   target: "127.0.0.1:28002"
+
+status:
+  enabled: true
+  listen: "127.0.0.1:19101" # MUST be loopback (127.0.0.1 or [::1]) only

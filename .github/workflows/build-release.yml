@@ -1,0 +1,79 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install libpcap-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpcap-dev
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build linux/amd64 binary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            GIT_TAG="${GITHUB_REF#refs/tags/}"
+            VERSION="${GIT_TAG}"
+          else
+            GIT_TAG="$(git describe --tags --exact-match 2>/dev/null || echo 'dev')"
+            VERSION="$(git rev-parse --short HEAD)"
+          fi
+          GIT_COMMIT="$(git rev-parse HEAD)"
+          BUILD_TIME="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+          CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build \
+            -trimpath \
+            -ldflags="-s -w -X main.Version=${VERSION} -X main.GitTag=${GIT_TAG} -X main.GitCommit=${GIT_COMMIT} -X main.BuildTime=${BUILD_TIME}" \
+            -o dist/paqet-ir-linux-amd64 \
+            ./cmd/paqet-ir
+
+          (cd dist && sha256sum paqet-ir-linux-amd64 > paqet-ir-linux-amd64.sha256)
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: paqet-ir-linux-amd64
+          path: |
+            dist/paqet-ir-linux-amd64
+            dist/paqet-ir-linux-amd64.sha256
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/paqet-ir-linux-amd64
+            dist/paqet-ir-linux-amd64.sha256
+            scripts/install.sh
+            deploy/systemd/paqet-ir@.service
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

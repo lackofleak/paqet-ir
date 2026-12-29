@@ -1,0 +1,50 @@
+# Reproducible Ubuntu 24.04 LTS (glibc 2.39) builder for paqet-ir.
+# Produces a stripped CGO binary linked against libpcap.so.0.8 that runs
+# cleanly on both Ubuntu 24.04 LTS and Ubuntu 26.04 LTS hosts.
+
+FROM ubuntu:24.04 AS builder
+
+ARG GO_VERSION=1.27.5
+ARG TARGETARCH=amd64
+ARG VERSION=v1.0.0
+ARG GIT_TAG=v1.0.0
+ARG GIT_COMMIT=unknown
+ARG BUILD_TIME=unknown
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PATH="/usr/local/go/bin:${PATH}"
+
+RUN apt-get update -qq && \
+    apt-get install -y -qq --no-install-recommends \
+        ca-certificates \
+        curl \
+        build-essential \
+        libpcap-dev \
+        pkg-config \
+        git && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" -o /tmp/go.tgz && \
+    tar -C /usr/local -xzf /tmp/go.tgz && \
+    rm -f /tmp/go.tgz && \
+    go version
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+RUN mkdir -p /out && \
+    CGO_ENABLED=1 GOOS=linux GOARCH="${TARGETARCH}" \
+    go build -trimpath \
+        -ldflags="-s -w -X main.Version=${VERSION} -X main.GitTag=${GIT_TAG} -X main.GitCommit=${GIT_COMMIT} -X main.BuildTime=${BUILD_TIME}" \
+        -o "/out/paqet-ir-linux-${TARGETARCH}" \
+        ./cmd/paqet-ir && \
+    cd /out && \
+    sha256sum "paqet-ir-linux-${TARGETARCH}" > "paqet-ir-linux-${TARGETARCH}.sha256"
+
+# Minimal artifact export stage (used by `make release` via BuildKit --output)
+FROM scratch AS artifacts
+COPY --from=builder /out/ /

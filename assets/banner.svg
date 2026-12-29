@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 340" width="1280" height="340" role="img" aria-label="paqet-ir — Stealth Raw-TCP / KCP Server-to-Server Tunnel">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B0B0B"/>
+      <stop offset="55%" stop-color="#0D1117"/>
+      <stop offset="100%" stop-color="#131720"/>
+    </linearGradient>
+    <radialGradient id="orangeGlow" cx="78%" cy="46%" r="42%">
+      <stop offset="0%" stop-color="#F25C19" stop-opacity="0.20"/>
+      <stop offset="55%" stop-color="#F25C19" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#F25C19" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="pipeGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F25C19" stop-opacity="0.95"/>
+      <stop offset="50%" stop-color="#FF8A4C" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#22C55E" stop-opacity="0.9"/>
+    </linearGradient>
+    <linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F25C19"/>
+      <stop offset="100%" stop-color="#FF8A4C"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#FFFFFF" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+    <clipPath id="cardClip">
+      <rect x="0" y="0" width="1280" height="340" rx="16"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <!-- Canvas & subtle network grid -->
+    <rect width="1280" height="340" fill="url(#bg)"/>
+    <rect width="1280" height="340" fill="url(#grid)"/>
+    <rect width="1280" height="340" fill="url(#orangeGlow)"/>
+
+    <!-- Subtle top orange accent hairline -->
+    <rect x="0" y="0" width="1280" height="3" fill="url(#accentBar)" opacity="0.85"/>
+
+    <!-- Decorative right-side vector packet/tunnel schematic -->
+    <g transform="translate(810, 48)" opacity="0.95">
+      <!-- Subtle backdrop card -->
+      <rect x="0" y="0" width="414" height="244" rx="12" fill="#11161F" fill-opacity="0.72" stroke="#252C38" stroke-width="1"/>
+
+      <!-- Schematic header -->
+      <circle cx="20" cy="22" r="3.5" fill="#F25C19"/>
+      <text x="32" y="26" fill="#8E96A4" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" letter-spacing="1.2">SERVER-TO-SERVER STEALTH WIRE</text>
+
+      <!-- Divider -->
+      <line x1="16" y1="38" x2="398" y2="38" stroke="#1F2633" stroke-width="1"/>
+
+      <!-- Left Node: IRAN RELAY -->
+      <rect x="20" y="64" width="108" height="84" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+      <rect x="20" y="64" width="108" height="3" rx="1.5" fill="#F25C19"/>
+      <text x="74" y="92" text-anchor="middle" fill="#F5F5F5" font-family="'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">IRAN NODE</text>
+      <text x="74" y="111" text-anchor="middle" fill="#8E96A4" font-family="'SFMono-Regular', Consolas, monospace" font-size="10">203.0.113.10</text>
+      <text x="74" y="130" text-anchor="middle" fill="#F25C19" font-family="'SFMono-Regular', Consolas, monospace" font-size="9.5">127.0.0.1:18001</text>
+
+      <!-- Right Node: FOREIGN EXIT -->
+      <rect x="286" y="64" width="108" height="84" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+      <rect x="286" y="64" width="108" height="3" rx="1.5" fill="#22C55E"/>
+      <text x="340" y="92" text-anchor="middle" fill="#F5F5F5" font-family="'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">EXIT NODE</text>
+      <text x="340" y="111" text-anchor="middle" fill="#8E96A4" font-family="'SFMono-Regular', Consolas, monospace" font-size="10">198.51.100.20</text>
+      <text x="340" y="130" text-anchor="middle" fill="#22C55E" font-family="'SFMono-Regular', Consolas, monospace" font-size="9.5">127.0.0.1:28001</text>
+
+      <!-- Tunnel arcs & encrypted packet indicators -->
+      <path d="M 128 96 C 170 76, 244 76, 286 96" fill="none" stroke="url(#pipeGrad)" stroke-width="2" stroke-dasharray="5 4"/>
+      <path d="M 128 116 C 170 136, 244 136, 286 116" fill="none" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.5" stroke-dasharray="3 4"/>
+
+      <!-- Center packet badge -->
+      <rect x="158" y="88" width="98" height="36" rx="6" fill="#1B1310" stroke="#F25C19" stroke-opacity="0.7" stroke-width="1"/>
+      <text x="207" y="103" text-anchor="middle" fill="#F5F5F5" font-family="'SFMono-Regular', Consolas, monospace" font-size="9.5" font-weight="700">Raw TCP / KCP</text>
+      <text x="207" y="116" text-anchor="middle" fill="#FF9E6B" font-family="'SFMono-Regular', Consolas, monospace" font-size="8.5">ChaCha20-Poly1305</text>
+
+      <!-- Endpoint dots -->
+      <circle cx="128" cy="96" r="3.5" fill="#F25C19"/>
+      <circle cx="286" cy="96" r="3.5" fill="#22C55E"/>
+      <circle cx="128" cy="116" r="2.5" fill="#38BDF8"/>
+      <circle cx="286" cy="116" r="2.5" fill="#38BDF8"/>
+
+      <!-- Bottom telemetry strip inside schematic -->
+      <rect x="20" y="172" width="374" height="52" rx="7" fill="#0D1117" stroke="#222834" stroke-width="1"/>
+      <text x="34" y="193" fill="#8E96A4" font-family="'SFMono-Regular', Consolas, monospace" font-size="10">STEALTH</text>
+      <text x="34" y="210" fill="#F5F5F5" font-family="'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="600">auto (tls13_real)</text>
+
+      <line x1="176" y1="181" x2="176" y2="215" stroke="#222834" stroke-width="1"/>
+      <text x="190" y="193" fill="#8E96A4" font-family="'SFMono-Regular', Consolas, monospace" font-size="10">FAMILY</text>
+      <text x="190" y="210" fill="#38BDF8" font-family="'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="600">dual-v6</text>
+
+      <line x1="278" y1="181" x2="278" y2="215" stroke="#222834" stroke-width="1"/>
+      <text x="292" y="193" fill="#8E96A4" font-family="'SFMono-Regular', Consolas, monospace" font-size="10">RST LEAKS</text>
+      <text x="292" y="210" fill="#22C55E" font-family="'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="700">0 (OK)</text>
+    </g>
+
+    <!-- Left main hero typography -->
+    <g transform="translate(64, 62)">
+      <!-- Eyebrow -->
+      <rect x="0" y="0" width="32" height="3" rx="1.5" fill="#F25C19"/>
+      <text x="44" y="5" fill="#F25C19" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12" font-weight="700" letter-spacing="1.8">ANTI-DPI BACKBONE TUNNEL</text>
+
+      <!-- Title -->
+      <text x="0" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="76" font-weight="800" letter-spacing="-2.2">
+        <tspan fill="#F5F5F5">paqet</tspan><tspan fill="#F25C19">-ir</tspan>
+      </text>
+
+      <!-- Subtitle -->
+      <text x="2" y="138" fill="#A5B0BE" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="400">
+        Stealth Raw-TCP / KCP Server-to-Server Tunnel with TLS 1.3 &amp; Stateless PSK Fallback
+      </text>
+
+      <!-- 3 minimal pill badges -->
+      <g transform="translate(0, 174)">
+        <!-- Pill 1 -->
+        <rect x="0" y="0" width="144" height="34" rx="17" fill="#161B22" stroke="#2D3542" stroke-width="1"/>
+        <circle cx="19" cy="17" r="4" fill="#22C55E"/>
+        <text x="32" y="21.5" fill="#E6EDF3" font-family="'SFMono-Regular', Consolas, monospace" font-size="12.5" font-weight="600">TLS 1.3 Real</text>
+
+        <!-- Pill 2 -->
+        <rect x="158" y="0" width="218" height="34" rx="17" fill="#161B22" stroke="#2D3542" stroke-width="1"/>
+        <circle cx="177" cy="17" r="4" fill="#F25C19"/>
+        <text x="190" y="21.5" fill="#E6EDF3" font-family="'SFMono-Regular', Consolas, monospace" font-size="12.5" font-weight="600">Stateless PSK (X25519)</text>
+
+        <!-- Pill 3 -->
+        <rect x="390" y="0" width="184" height="34" rx="17" fill="#161B22" stroke="#2D3542" stroke-width="1"/>
+        <circle cx="409" cy="17" r="4" fill="#38BDF8"/>
+        <text x="422" y="21.5" fill="#E6EDF3" font-family="'SFMono-Regular', Consolas, monospace" font-size="12.5" font-weight="600">nftables RST Guard</text>
+      </g>
+    </g>
+
+    <!-- Outer border -->
+    <rect x="0.5" y="0.5" width="1279" height="339" rx="15.5" fill="none" stroke="#262C36" stroke-width="1"/>
+  </g>
+</svg>
