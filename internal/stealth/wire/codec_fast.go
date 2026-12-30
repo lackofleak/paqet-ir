@@ -23,6 +23,11 @@ const (
 	ipProtoTCP = 6
 )
 
+var (
+	ErrNotTCPPacket = errors.New("wire: packet does not contain IP+TCP layers")
+	ErrInvalidMAC   = errors.New("wire: invalid source or destination MAC address")
+)
+
 // EncodeSegmentInto serializes a tcpstate.Segment into dst as a complete Ethernet + IPv4/IPv6 + TCP
 // wire frame strictly matching the Ubuntu 24.04/26.04 Linux TCP/IP header profile:
 //   - DSCP=0, ECN=0 (TOS=0 / TrafficClass=0, ECE/CWR/NS=0)

@@ -1,4 +1,4 @@
-VERSION    ?= v2.0.0
+VERSION    ?= v2.0.1
 GIT_TAG    ?= $(shell git describe --tags --exact-match 2>/dev/null || echo $(VERSION))
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -11,15 +11,13 @@ LDFLAGS := -s -w \
 	-X main.GitCommit=$(GIT_COMMIT) \
 	-X main.BuildTime=$(BUILD_TIME)
 
-PURE_PKGS  = $(shell CGO_ENABLED=0 go list -f '{{.ImportPath}} {{join .Deps " "}}' ./... | awk '!/gopacket\/pcap/ {print $$1}')
-
 .PHONY: test vet build-local release clean
 
 vet:
-	CGO_ENABLED=0 go vet $(PURE_PKGS)
+	CGO_ENABLED=0 go vet ./...
 
 test:
-	go test -race -count=1 $(PURE_PKGS)
+	go test -race -count=1 ./...
 
 build-local:
 	@mkdir -p dist

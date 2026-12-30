@@ -13,11 +13,6 @@ import (
 	"paqet/internal/stealth/tcpstate"
 )
 
-var (
-	ErrNotTCPPacket = errors.New("wire: packet does not contain IP+TCP layers")
-	ErrInvalidMAC   = errors.New("wire: invalid source or destination MAC address")
-)
-
 // EncodeEthernetSegment serializes a tcpstate.Segment into an Ethernet + IPv4/IPv6 + TCP
 // wire frame strictly adhering to the Ubuntu 24.04/26.04 Linux TCP/IP header profile:
 //   - DSCP=0, ECN=0 (TOS=0 / TrafficClass=0)

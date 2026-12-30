@@ -29,8 +29,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gopacket/gopacket"
-
 	"paqet/internal/bpf"
 	"paqet/internal/bridge"
 	"paqet/internal/irconfig"
@@ -46,8 +44,8 @@ import (
 // simLossyGROHub simulates an Ethernet/IP/TCP wire connecting one Kharej server
 // RawTransport to multiple Iran client RawTransports with zero root privileges.
 //
-// Every packet in both directions is serialized with wire.EncodeEthernetSegment
-// and decoded with wire.SegmentDecoder. In Data Mode (TLS AppData 0x17 records),
+// Every packet in both directions is serialized with wire.EncodeSegmentInto
+// and decoded with wire.DecodeSegment. In Data Mode (TLS AppData 0x17 records),
 // the wire injects configurable packet loss (~2-3%) and Linux GRO coalescing
 // (merging contiguous segments into one larger TCP segment with the first Seq).
 type simLossyGROHub struct {
@@ -145,14 +143,13 @@ func (p *lossyGROPipe) transmit(seg tcpstate.Segment, deliver func(tcpstate.Segm
 	}
 
 	// Exercise the real L2/L3/L4 Ethernet + IP + TCP codec on every packet.
-	sbuf := gopacket.NewSerializeBuffer()
-	frame, err := wire.EncodeEthernetSegment(sbuf, p.srcMAC, p.dstMAC, seg)
+	frame, err := wire.EncodeSegmentInto(nil, p.srcMAC, p.dstMAC, seg)
 	if err != nil {
 		return fmt.Errorf("sim wire encode: %w", err)
 	}
 	p.hub.encodedFrames.Add(1)
 
-	decoded, err := wire.NewSegmentDecoder().Decode(frame)
+	decoded, err := wire.DecodeSegment(frame, nil)
 	if err != nil {
 		return fmt.Errorf("sim wire decode: %w", err)
 	}
@@ -984,8 +981,8 @@ func TestE2E_FullStackLoopbackToLoopback(t *testing.T) {
 			Seq:    987654,
 			Flags:  tcpstate.TCPFlags{RST: true},
 		}
-		rstFrame, err := wire.EncodeEthernetSegment(
-			gopacket.NewSerializeBuffer(),
+		rstFrame, err := wire.EncodeSegmentInto(
+			nil,
 			net.HardwareAddr{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01},
 			net.HardwareAddr{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xff},
 			rstSeg,

@@ -25,10 +25,8 @@ jobs:
           go-version: "1.27"
           cache: true
 
-      - name: Vet (pure-Go paqet-ir packages)
-        run: |
-          PKGS="$(CGO_ENABLED=0 go list -f '{{.ImportPath}} {{join .Deps " "}}' ./... | awk '!/gopacket\/pcap/ {print $1}')"
-          CGO_ENABLED=0 go vet ${PKGS}
+      - name: Go vet (100% pure-Go)
+        run: CGO_ENABLED=0 go vet ./...
 
       - name: Build linux/amd64 binary
         run: |
