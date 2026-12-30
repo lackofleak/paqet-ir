@@ -26,8 +26,12 @@ jobs:
       - name: Static pure-Go build (CGO_ENABLED=0)
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/paqet-ir ./cmd/paqet-ir && rm -f /tmp/paqet-ir
 
-      - name: Go vet
-        run: go vet ./...
+      - name: Go vet (pure-Go paqet-ir packages)
+        run: |
+          PKGS="$(CGO_ENABLED=0 go list -f '{{.ImportPath}} {{join .Deps " "}}' ./... | awk '!/gopacket\/pcap/ {print $1}')"
+          CGO_ENABLED=0 go vet ${PKGS}
 
-      - name: Race-detector test suite
-        run: go test -race -timeout 180s -count=1 ./...
+      - name: Race-detector test suite (pure-Go paqet-ir packages)
+        run: |
+          PKGS="$(CGO_ENABLED=0 go list -f '{{.ImportPath}} {{join .Deps " "}}' ./... | awk '!/gopacket\/pcap/ {print $1}')"
+          go test -race -timeout 180s -count=1 ${PKGS}

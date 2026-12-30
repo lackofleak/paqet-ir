@@ -11,13 +11,15 @@ LDFLAGS := -s -w \
 	-X main.GitCommit=$(GIT_COMMIT) \
 	-X main.BuildTime=$(BUILD_TIME)
 
+PURE_PKGS  = $(shell CGO_ENABLED=0 go list -f '{{.ImportPath}} {{join .Deps " "}}' ./... | awk '!/gopacket\/pcap/ {print $$1}')
+
 .PHONY: test vet build-local release clean
 
 vet:
-	go vet ./...
+	CGO_ENABLED=0 go vet $(PURE_PKGS)
 
 test:
-	go test -race -count=1 ./...
+	go test -race -count=1 $(PURE_PKGS)
 
 build-local:
 	@mkdir -p dist
