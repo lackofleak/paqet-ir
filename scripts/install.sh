@@ -29,7 +29,7 @@ Usage: sudo ./scripts/install.sh [OPTIONS]
 Options:
   --binary PATH             Install a prebuilt/offline paqet-ir binary (recommended for Iran VPS)
   --from-release OWNER/REPO Download paqet-ir-linux-<arch> + .sha256 from GitHub Releases
-  --version TAG             Release tag to install with --from-release (default: latest, e.g. v1.0.0)
+  --version TAG             Release tag to install with --from-release (default: latest, e.g. v2.0.0)
   --token TOKEN             GitHub token for private repositories (or set GITHUB_TOKEN env var)
   --non-interactive         Do not prompt to launch `paqet-ir init` after installation
   -h, --help                Show this help message
@@ -65,7 +65,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --version)
-            [[ $# -ge 2 ]] || die "--version requires a tag (e.g. v1.0.0)"
+            [[ $# -ge 2 ]] || die "--version requires a tag (e.g. v2.0.0)"
             RELEASE_VERSION="$2"
             shift 2
             ;;
@@ -114,75 +114,25 @@ detect_arch() {
     esac
 }
 
-has_libpcap_runtime() {
-    if command -v ldconfig >/dev/null 2>&1; then
-        if ldconfig -p 2>/dev/null | grep -qE 'libpcap\.so(\.[0-9]+)?'; then
-            return 0
-        fi
-    fi
-    return 1
-}
-
-apt_pkg_exists() {
-    local pkg="$1"
-    apt-cache show "${pkg}" >/dev/null 2>&1
-}
-
 install_dependencies() {
-    local building_from_source="$1"
-    local need_curl="$2"
+    local need_curl="$1"
 
-    if ! command -v apt-get >/dev/null 2>&1; then
-        if ! has_libpcap_runtime; then
-            die "apt-get not found and libpcap is missing; install libpcap manually and re-run"
-        fi
+    if [[ "${need_curl}" -ne 1 ]]; then
+        log "Pure-Go static binary requires zero external runtime libraries (no libpcap needed)"
         return 0
     fi
 
-    local pkgs=()
-    local need_update=0
-
-    if [[ "${need_curl}" -eq 1 ]] && ! command -v curl >/dev/null 2>&1; then
-        pkgs+=("curl")
-        need_update=1
+    if command -v curl >/dev/null 2>&1; then
+        return 0
     fi
 
-    if [[ "${building_from_source}" -eq 1 ]]; then
-        if ! dpkg -s libpcap-dev >/dev/null 2>&1; then
-            pkgs+=("libpcap-dev")
-            need_update=1
-        fi
-        if ! command -v gcc >/dev/null 2>&1; then
-            pkgs+=("build-essential")
-            need_update=1
-        fi
-        if ! command -v pkg-config >/dev/null 2>&1; then
-            pkgs+=("pkg-config")
-            need_update=1
-        fi
-    else
-        if ! has_libpcap_runtime; then
-            DEBIAN_FRONTEND=noninteractive apt-get update -qq
-            need_update=0
-            if apt_pkg_exists libpcap0.8t64; then
-                pkgs+=("libpcap0.8t64")
-            elif apt_pkg_exists libpcap0.8; then
-                pkgs+=("libpcap0.8")
-            else
-                pkgs+=("libpcap-dev")
-            fi
-        fi
+    if ! command -v apt-get >/dev/null 2>&1; then
+        die "curl is required for --from-release; install curl manually and re-run"
     fi
 
-    if [[ "${#pkgs[@]}" -gt 0 ]]; then
-        log "Installing required packages: ${pkgs[*]}"
-        if [[ "${need_update}" -eq 1 ]]; then
-            DEBIAN_FRONTEND=noninteractive apt-get update -qq
-        fi
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}"
-    else
-        log "Runtime dependencies (libpcap) already satisfied"
-    fi
+    log "Installing curl for release download..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl
 }
 
 extract_github_asset_url() {
@@ -326,10 +276,10 @@ install_binary() {
     tmp_bin="$(mktemp)"
     trap 'rm -f "${tmp_bin}"; cleanup' EXIT
 
-    log "Building paqet-ir from source (${REPO_ROOT}/cmd/paqet-ir)..."
+    log "Building pure-Go static paqet-ir from source (${REPO_ROOT}/cmd/paqet-ir)..."
     (
         cd "${REPO_ROOT}"
-        CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o "${tmp_bin}" ./cmd/paqet-ir
+        CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${tmp_bin}" ./cmd/paqet-ir
     )
     install -m 0755 "${tmp_bin}" "${INSTALL_BIN}"
     rm -f "${tmp_bin}"
@@ -363,8 +313,8 @@ LimitNOFILE=65536
 StateDirectory=paqet-ir
 StateDirectoryMode=0700
 
-CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
-AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_BPF CAP_PERFMON
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN CAP_BPF CAP_PERFMON
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
@@ -431,16 +381,12 @@ main() {
         die "Use either --binary or --from-release, not both"
     fi
 
-    local building_from_source=1
     local need_curl=0
-    if [[ -n "${PREBUILT_BIN}" ]]; then
-        building_from_source=0
-    elif [[ -n "${RELEASE_REPO}" ]]; then
-        building_from_source=0
+    if [[ -n "${RELEASE_REPO}" ]]; then
         need_curl=1
     fi
 
-    install_dependencies "${building_from_source}" "${need_curl}"
+    install_dependencies "${need_curl}"
     install_binary
     prepare_directories
     install_systemd_unit

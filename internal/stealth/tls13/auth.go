@@ -5,11 +5,15 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
+
+	"paqet/internal/stealth/record"
 )
 
 const (
@@ -38,11 +42,32 @@ var (
 	ErrZeroClientRandom    = errors.New("tls13: client_random is all zeros")
 )
 
-// SessionKeys holds the directional 32-byte ChaCha20-Poly1305 keys exported from
-// a completed authenticated TLS 1.3 handshake.
+// SessionKeys holds the directional 32-byte AEAD keys and negotiated cipher exported from
+// a completed authenticated TLS 1.3 or stateless_psk handshake.
 type SessionKeys struct {
 	ClientToServer [32]byte
 	ServerToClient [32]byte
+	Cipher         string // record.CipherAES128GCM or record.CipherChaCha20Poly1305
+}
+
+// ResolveTLS13Cipher deterministically selects the Data Mode AEAD cipher for tls13_real:
+//   - Explicit "aes128gcm" or "chacha20poly1305" uses that cipher directly.
+//   - "auto" (or empty) derives deterministically from the mutually negotiated TLS 1.3
+//     cipher suite so both peers always agree without extra wire metadata.
+func ResolveTLS13Cipher(configCipher string, tlsCipherSuite uint16) string {
+	switch strings.ToLower(strings.TrimSpace(configCipher)) {
+	case record.CipherAES128GCM:
+		return record.CipherAES128GCM
+	case record.CipherChaCha20Poly1305:
+		return record.CipherChaCha20Poly1305
+	default:
+		switch tlsCipherSuite {
+		case tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384:
+			return record.CipherAES128GCM
+		default:
+			return record.CipherChaCha20Poly1305
+		}
+	}
 }
 
 func sessionKeysFromExported(exported []byte) (SessionKeys, error) {

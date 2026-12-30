@@ -4,70 +4,71 @@ package canary
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
-	"time"
 
-	"github.com/gopacket/gopacket/pcap"
+	"golang.org/x/sys/unix"
 
 	"paqet/internal/bpf"
 )
 
 const (
-	canarySockbuf     = 256 * 1024
-	canarySnapLen     = 128
-	canaryReadTimeout = 50 * time.Millisecond
+	canarySockbuf       = 256 * 1024
+	canaryFrameBufLen   = 256
+	canaryPollTimeoutMs = 25
 )
 
-// Start opens a real outbound-only pcap.Handle (pcap.DirectionOut) on ifaceName using
-// internal/bpf.BuildCanaryFilter and continuously monitors for kernel-leaked TCP RSTs
-// until ctx is canceled or Close() is called.
+// Start opens a pure-Go outbound-only Linux AF_PACKET (SOCK_RAW) monitor on ifaceName
+// with internal/bpf.CompileCanaryFilter attached via SO_ATTACH_FILTER (zero libpcap/CGo)
+// and continuously monitors for kernel-leaked TCP RSTs until ctx is canceled or Close() is called.
 func Start(ctx context.Context, ifaceName string, filterOpts bpf.FilterOptions, cfg Config, onLeak func(LeakEvent)) (*Monitor, error) {
 	if ifaceName == "" {
 		return nil, errors.New("canary: interface name is required")
 	}
 
-	filterExpr, err := bpf.BuildCanaryFilter(filterOpts)
+	ifi, err := net.InterfaceByName(ifaceName)
 	if err != nil {
-		return nil, fmt.Errorf("canary: build bpf filter: %w", err)
+		return nil, fmt.Errorf("canary: lookup interface %q: %w", ifaceName, err)
 	}
 
-	inactive, err := pcap.NewInactiveHandle(ifaceName)
+	prog, err := bpf.CompileCanaryFilter(filterOpts)
 	if err != nil {
-		return nil, fmt.Errorf("canary: create inactive pcap handle on %q: %w", ifaceName, err)
-	}
-	defer inactive.CleanUp()
-
-	if err := inactive.SetBufferSize(canarySockbuf); err != nil {
-		return nil, fmt.Errorf("canary: set buffer size: %w", err)
-	}
-	if err := inactive.SetSnapLen(canarySnapLen); err != nil {
-		return nil, fmt.Errorf("canary: set snaplen: %w", err)
-	}
-	if err := inactive.SetPromisc(false); err != nil {
-		return nil, fmt.Errorf("canary: set promisc: %w", err)
-	}
-	if err := inactive.SetTimeout(canaryReadTimeout); err != nil {
-		return nil, fmt.Errorf("canary: set timeout: %w", err)
-	}
-	if err := inactive.SetImmediateMode(true); err != nil {
-		return nil, fmt.Errorf("canary: set immediate mode: %w", err)
+		return nil, fmt.Errorf("canary: compile bpf filter: %w", err)
 	}
 
-	handle, err := inactive.Activate()
+	ethAllBE := (uint16(unix.ETH_P_ALL)<<8)&0xff00 | (uint16(unix.ETH_P_ALL)>>8)&0x00ff
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, int(ethAllBE))
 	if err != nil {
-		return nil, fmt.Errorf("canary: activate pcap handle on %q: %w", ifaceName, err)
+		return nil, fmt.Errorf("canary: open AF_PACKET socket on %q: %w", ifaceName, err)
 	}
 
-	if err := handle.SetDirection(pcap.DirectionOut); err != nil {
-		handle.Close()
-		return nil, fmt.Errorf("canary: set direction out on %q: %w", ifaceName, err)
+	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, canarySockbuf)
+
+	fprog := unix.SockFprog{
+		Len:    uint16(len(prog)),
+		Filter: &prog[0],
 	}
-	if err := handle.SetBPFFilter(filterExpr); err != nil {
-		handle.Close()
-		return nil, fmt.Errorf("canary: set BPF filter %q on %q: %w", filterExpr, ifaceName, err)
+	if err := unix.SetsockoptSockFprog(fd, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &fprog); err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("canary: attach BPF filter on %q: %w", ifaceName, err)
+	}
+
+	if err := unix.Bind(fd, &unix.SockaddrLinklayer{
+		Protocol: ethAllBE,
+		Ifindex:  ifi.Index,
+	}); err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("canary: bind AF_PACKET on %q: %w", ifaceName, err)
+	}
+
+	wakeFD, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	if err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("canary: create eventfd: %w", err)
 	}
 
 	mon := NewMonitor(cfg, onLeak)
@@ -76,44 +77,64 @@ func Start(ctx context.Context, ifaceName string, filterOpts bpf.FilterOptions, 
 	var (
 		closed atomic.Bool
 		wg     sync.WaitGroup
-		readMu sync.Mutex
 	)
 
 	mon.stopFn = func() error {
 		closed.Store(true)
 		cancel()
+		var one [8]byte
+		binary.LittleEndian.PutUint64(one[:], 1)
+		_, _ = unix.Write(wakeFD, one[:])
 		wg.Wait()
-		readMu.Lock()
-		handle.Close()
-		readMu.Unlock()
+		_ = unix.Close(fd)
+		_ = unix.Close(wakeFD)
 		return nil
 	}
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		var buf [canaryFrameBufLen]byte
+		pollFds := [2]unix.PollFd{
+			{Fd: int32(fd), Events: unix.POLLIN},
+			{Fd: int32(wakeFD), Events: unix.POLLIN},
+		}
 		for {
 			if closed.Load() || runCtx.Err() != nil {
 				return
 			}
-			readMu.Lock()
-			if closed.Load() {
-				readMu.Unlock()
-				return
-			}
-			zdata, _, err := handle.ZeroCopyReadPacketData()
+			nReady, err := unix.Poll(pollFds[:], canaryPollTimeoutMs)
 			if err != nil {
-				readMu.Unlock()
-				if errors.Is(err, pcap.NextErrorTimeoutExpired) {
+				if err == unix.EINTR {
 					continue
 				}
 				return
 			}
-			// Copy frame before unlocking so ProcessPacket never races with pcap ring buffer reuse.
-			frame := append([]byte(nil), zdata...)
-			readMu.Unlock()
+			if closed.Load() || runCtx.Err() != nil || pollFds[1].Revents&(unix.POLLIN|unix.POLLERR|unix.POLLHUP) != 0 {
+				return
+			}
+			if nReady == 0 || pollFds[0].Revents&unix.POLLIN == 0 {
+				continue
+			}
 
-			mon.ProcessPacket(frame)
+			for {
+				n, from, rerr := unix.Recvfrom(fd, buf[:], unix.MSG_DONTWAIT)
+				if rerr != nil {
+					if rerr == unix.EAGAIN || rerr == unix.EWOULDBLOCK {
+						break
+					}
+					if rerr == unix.EINTR {
+						continue
+					}
+					return
+				}
+				if ll, ok := from.(*unix.SockaddrLinklayer); ok && ll.Pkttype != unix.PACKET_OUTGOING {
+					continue
+				}
+				if n > 0 {
+					mon.ProcessPacket(buf[:n])
+				}
+			}
 		}
 	}()
 

@@ -40,9 +40,12 @@ type Token struct {
 	PeerIPv6        string `json:"peer_ipv6,omitempty"`
 	TunnelPort      uint16 `json:"tunnel_port"`
 	StealthMode     string `json:"stealth_mode,omitempty"`
+	Cipher          string `json:"cipher,omitempty"`
 	SNI             string `json:"sni"`
 	PSK             string `json:"psk"`
 	Profile         string `json:"profile"`
+	Engine          string `json:"engine,omitempty"`
+	MultipathMode   string `json:"multipath_mode,omitempty"`
 	MTUIPv4         int    `json:"mtu_ipv4"`
 	MTUIPv6         int    `json:"mtu_ipv6"`
 	UTLSFingerprint string `json:"utls_fingerprint"`
@@ -64,6 +67,36 @@ func (t Token) EffectiveStealthMode() string {
 		return irconfig.StealthModeTLS13Real
 	}
 	return sm
+}
+
+// EffectiveCipher returns the token's AEAD cipher preference, safely defaulting
+// to "auto" when absent in older v1.2.x pairing tokens.
+func (t Token) EffectiveCipher() string {
+	c := strings.ToLower(strings.TrimSpace(t.Cipher))
+	if c == "" {
+		return irconfig.CipherAuto
+	}
+	return c
+}
+
+// EffectiveEngine returns the token's transport engine ("v2" or "legacy_kcp"),
+// safely defaulting to "v2" when absent in older v1.2/v1.3 pairing tokens.
+func (t Token) EffectiveEngine() string {
+	e := strings.ToLower(strings.TrimSpace(t.Engine))
+	if e == "" {
+		return irconfig.EngineV2
+	}
+	return e
+}
+
+// EffectiveMultipathMode returns the token's multipath mode ("off", "auto", "stripe",
+// or "redundant"), safely defaulting to "off" when absent in older v1.2/v1.3 tokens.
+func (t Token) EffectiveMultipathMode() string {
+	m := strings.ToLower(strings.TrimSpace(t.MultipathMode))
+	if m == "" {
+		return irconfig.MultipathModeOff
+	}
+	return m
 }
 
 // Validate checks version, field formats, mode-to-IP consistency, PSK length,
@@ -124,6 +157,15 @@ func (t Token) Validate() error {
 		}
 	}
 
+	if c := strings.ToLower(strings.TrimSpace(t.Cipher)); c != "" {
+		switch c {
+		case irconfig.CipherAuto, irconfig.CipherAES128GCM, irconfig.CipherChaCha20Poly1305:
+		default:
+			errs = append(errs, fmt.Errorf("cipher must be %q, %q, or %q (got %q)",
+				irconfig.CipherAuto, irconfig.CipherAES128GCM, irconfig.CipherChaCha20Poly1305, t.Cipher))
+		}
+	}
+
 	if t.EffectiveStealthMode() != irconfig.StealthModeStatelessPSK || strings.TrimSpace(t.SNI) != "" {
 		if err := validateSNI(t.SNI); err != nil {
 			errs = append(errs, err)
@@ -139,6 +181,23 @@ func (t Token) Validate() error {
 		irconfig.ProfileThroughput, irconfig.ProfileRescue, irconfig.ProfileCustom:
 	default:
 		errs = append(errs, fmt.Errorf("profile must be one of eco, balanced, gaming, throughput, rescue, custom (got %q)", t.Profile))
+	}
+
+	if e := strings.ToLower(strings.TrimSpace(t.Engine)); e != "" {
+		switch e {
+		case irconfig.EngineV2, irconfig.EngineLegacyKCP:
+		default:
+			errs = append(errs, fmt.Errorf("engine must be %q or %q (got %q)", irconfig.EngineV2, irconfig.EngineLegacyKCP, t.Engine))
+		}
+	}
+
+	if mp := strings.ToLower(strings.TrimSpace(t.MultipathMode)); mp != "" {
+		switch mp {
+		case irconfig.MultipathModeOff, irconfig.MultipathModeAuto, irconfig.MultipathModeStripe, irconfig.MultipathModeRedundant:
+		default:
+			errs = append(errs, fmt.Errorf("multipath_mode must be %q, %q, %q, or %q (got %q)",
+				irconfig.MultipathModeOff, irconfig.MultipathModeAuto, irconfig.MultipathModeStripe, irconfig.MultipathModeRedundant, t.MultipathMode))
+		}
 	}
 
 	if t.MTUIPv4 < 576 || t.MTUIPv4 > 1460 {
@@ -271,6 +330,11 @@ func FromKharejConfig(cfg *irconfig.Config, localV4, localV6 string) (Token, err
 		v4 = ""
 	}
 
+	mpMode := ""
+	if cp.Network.Multipath.Enabled || strings.TrimSpace(cp.Network.Multipath.Mode) != "" {
+		mpMode = cp.Network.Multipath.EffectiveMode()
+	}
+
 	tok := Token{
 		V:               CurrentVersion,
 		Instance:        strings.TrimSpace(cp.Instance),
@@ -280,9 +344,12 @@ func FromKharejConfig(cfg *irconfig.Config, localV4, localV6 string) (Token, err
 		PeerIPv6:        v6,
 		TunnelPort:      cp.Network.TunnelPort,
 		StealthMode:     cp.Stealth.Mode,
+		Cipher:          cp.Stealth.EffectiveCipher(),
 		SNI:             strings.TrimSpace(cp.Stealth.SNI),
 		PSK:             strings.TrimSpace(cp.Stealth.PSK),
 		Profile:         cp.Transport.Profile,
+		Engine:          cp.Transport.EffectiveEngine(),
+		MultipathMode:   mpMode,
 		MTUIPv4:         cp.Network.MTUIPv4,
 		MTUIPv6:         cp.Network.MTUIPv6,
 		UTLSFingerprint: cp.Stealth.UTLSFingerprint,
@@ -300,9 +367,12 @@ func normalizeToken(t Token) Token {
 	t.PeerIPv4 = strings.TrimSpace(t.PeerIPv4)
 	t.PeerIPv6 = strings.TrimSpace(t.PeerIPv6)
 	t.StealthMode = strings.TrimSpace(t.StealthMode)
+	t.Cipher = strings.ToLower(strings.TrimSpace(t.Cipher))
 	t.SNI = strings.TrimSpace(t.SNI)
 	t.PSK = strings.TrimSpace(t.PSK)
 	t.Profile = strings.TrimSpace(t.Profile)
+	t.Engine = strings.ToLower(strings.TrimSpace(t.Engine))
+	t.MultipathMode = strings.ToLower(strings.TrimSpace(t.MultipathMode))
 	t.UTLSFingerprint = strings.TrimSpace(t.UTLSFingerprint)
 	return t
 }

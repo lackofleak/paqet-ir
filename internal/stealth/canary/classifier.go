@@ -1,15 +1,13 @@
 package canary
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/gopacket/gopacket"
-	"github.com/gopacket/gopacket/layers"
 
 	"paqet/internal/irconfig"
 )
@@ -62,59 +60,85 @@ type LeakEvent struct {
 // ClassifyOutboundPacket inspects a raw outbound Ethernet frame (IPv4 or IPv6 + TCP)
 // and reports whether it is a kernel-leaked TCP RST matching the configured tunnel scope.
 func ClassifyOutboundPacket(frame []byte, cfg Config) (LeakEvent, bool) {
-	var (
-		eth     layers.Ethernet
-		ip4     layers.IPv4
-		ip6     layers.IPv6
-		tcp     layers.TCP
-		decoded = make([]gopacket.LayerType, 0, 4)
-	)
-	parser := gopacket.NewDecodingLayerParser(layers.LayerTypeEthernet, &eth, &ip4, &ip6, &tcp)
-	parser.IgnoreUnsupported = true
-	if err := parser.DecodeLayers(frame, &decoded); err != nil {
+	if len(frame) < 14 {
 		return LeakEvent{}, false
 	}
 
+	etherType := binary.BigEndian.Uint16(frame[12:14])
+	off := 14
+	for (etherType == 0x8100 || etherType == 0x88A8) && off+4 <= len(frame) {
+		etherType = binary.BigEndian.Uint16(frame[off+2 : off+4])
+		off += 4
+	}
+
 	var (
-		hasIP  bool
-		hasTCP bool
-		isV6   bool
-		srcIP  netip.Addr
-		dstIP  netip.Addr
+		isV6    bool
+		srcIP   netip.Addr
+		dstIP   netip.Addr
+		tcpData []byte
 	)
-	for _, lt := range decoded {
-		switch lt {
-		case layers.LayerTypeIPv4:
-			s, ok1 := netip.AddrFromSlice(ip4.SrcIP)
-			d, ok2 := netip.AddrFromSlice(ip4.DstIP)
-			if !ok1 || !ok2 {
-				return LeakEvent{}, false
-			}
-			srcIP = s.Unmap()
-			dstIP = d.Unmap()
-			isV6 = false
-			hasIP = true
-		case layers.LayerTypeIPv6:
-			s, ok1 := netip.AddrFromSlice(ip6.SrcIP)
-			d, ok2 := netip.AddrFromSlice(ip6.DstIP)
-			if !ok1 || !ok2 {
-				return LeakEvent{}, false
-			}
-			srcIP = s.Unmap()
-			dstIP = d.Unmap()
-			isV6 = true
-			hasIP = true
-		case layers.LayerTypeTCP:
-			hasTCP = true
+
+	switch etherType {
+	case 0x0800: // IPv4
+		if off+20 > len(frame) {
+			return LeakEvent{}, false
 		}
-	}
+		ip := frame[off:]
+		if ip[0]>>4 != 4 || ip[9] != 6 {
+			return LeakEvent{}, false
+		}
+		ihl := int(ip[0]&0x0f) * 4
+		if ihl < 20 || off+ihl > len(frame) {
+			return LeakEvent{}, false
+		}
+		totalLen := int(binary.BigEndian.Uint16(ip[2:4]))
+		if totalLen < ihl {
+			return LeakEvent{}, false
+		}
+		if off+totalLen <= len(frame) {
+			tcpData = ip[ihl:totalLen]
+		} else {
+			// Allow truncated snaplen capture (e.g. 128B canary snaplen) as long as TCP header is present.
+			tcpData = ip[ihl:]
+		}
+		var s4, d4 [4]byte
+		copy(s4[:], ip[12:16])
+		copy(d4[:], ip[16:20])
+		srcIP = netip.AddrFrom4(s4)
+		dstIP = netip.AddrFrom4(d4)
+		isV6 = false
 
-	if !hasIP || !hasTCP || !tcp.RST {
+	case 0x86DD: // IPv6
+		if off+40 > len(frame) {
+			return LeakEvent{}, false
+		}
+		ip := frame[off:]
+		if ip[0]>>4 != 6 || ip[6] != 6 {
+			return LeakEvent{}, false
+		}
+		var s16, d16 [16]byte
+		copy(s16[:], ip[8:24])
+		copy(d16[:], ip[24:40])
+		srcIP = netip.AddrFrom16(s16).Unmap()
+		dstIP = netip.AddrFrom16(d16).Unmap()
+		isV6 = true
+		tcpData = ip[40:]
+
+	default:
 		return LeakEvent{}, false
 	}
 
-	srcPort := uint16(tcp.SrcPort)
-	dstPort := uint16(tcp.DstPort)
+	if len(tcpData) < 20 {
+		return LeakEvent{}, false
+	}
+	// TCP RST flag is bit 2 (0x04) of byte 13.
+	if tcpData[13]&0x04 == 0 {
+		return LeakEvent{}, false
+	}
+
+	srcPort := binary.BigEndian.Uint16(tcpData[0:2])
+	dstPort := binary.BigEndian.Uint16(tcpData[2:4])
+	tcpSeq := binary.BigEndian.Uint32(tcpData[4:8])
 
 	// Directional port check matching bpf.BuildCanaryFilter:
 	// - kharej kernel leaks RST with sport == tunnel_port toward Iran peer.
@@ -149,7 +173,7 @@ func ClassifyOutboundPacket(frame []byte, cfg Config) (LeakEvent, bool) {
 
 	srcAP := netip.AddrPortFrom(srcIP, srcPort)
 	dstAP := netip.AddrPortFrom(dstIP, dstPort)
-	if cfg.IgnoreSelfRST != nil && cfg.IgnoreSelfRST(srcAP, dstAP, tcp.Seq) {
+	if cfg.IgnoreSelfRST != nil && cfg.IgnoreSelfRST(srcAP, dstAP, tcpSeq) {
 		return LeakEvent{}, false
 	}
 
@@ -158,7 +182,7 @@ func ClassifyOutboundPacket(frame []byte, cfg Config) (LeakEvent, bool) {
 		Src:        srcAP,
 		Dst:        dstAP,
 		IsIPv6:     isV6,
-		Seq:        tcp.Seq,
+		Seq:        tcpSeq,
 		Diagnostic: FormatDiagnostic(cfg, srcAP, dstAP),
 	}
 	return ev, true

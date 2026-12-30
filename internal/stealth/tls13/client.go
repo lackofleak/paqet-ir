@@ -16,6 +16,7 @@ import (
 type ClientOptions struct {
 	SNI                string
 	Fingerprint        string // "chrome", "firefox", "safari", or "randomized"
+	Cipher             string // "auto" (default), "aes128gcm", or "chacha20poly1305"
 	PSK                []byte // 32 bytes
 	ALPN               []string
 	RootCAs            *x509.CertPool
@@ -140,7 +141,12 @@ func ClientHandshake(ctx context.Context, conn net.Conn, opts ClientOptions) (Se
 	if err != nil {
 		return SessionKeys{}, fmt.Errorf("tls13: export keying material: %w", err)
 	}
-	return sessionKeysFromExported(exported)
+	keys, err := sessionKeysFromExported(exported)
+	if err != nil {
+		return SessionKeys{}, err
+	}
+	keys.Cipher = ResolveTLS13Cipher(opts.Cipher, cs.CipherSuite)
+	return keys, nil
 }
 
 func offersTLS13(uc *utls.UConn) bool {

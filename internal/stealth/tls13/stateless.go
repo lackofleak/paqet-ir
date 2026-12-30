@@ -9,9 +9,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/hkdf"
+
+	"paqet/internal/stealth/record"
 )
 
 const (
@@ -38,13 +41,73 @@ const (
 	statelessTLSVersionMajor   byte = 0x03
 	statelessTLSVersionMinor   byte = 0x03
 
-	statelessMaskDomain    = "paqet-ir-v1-stateless-mask"
-	statelessAuthDomain    = "paqet-ir-v1-stateless-auth"
-	statelessConfirmDomain = "paqet-ir-v1-stateless-confirm"
-	statelessReplayDomain  = "paqet-ir-v1-stateless-replay"
-	statelessInfoC2S       = "paqet-ir-v1-stateless-c2s"
-	statelessInfoS2C       = "paqet-ir-v1-stateless-s2c"
+	statelessMaskDomain        = "paqet-ir-v1-stateless-mask"
+	statelessAuthDomain        = "paqet-ir-v1-stateless-auth"
+	statelessConfirmDomain     = "paqet-ir-v1-stateless-confirm"
+	statelessConfirmMetaDomain = "paqet-ir-v1-stateless-confirm-meta"
+	statelessReplayDomain      = "paqet-ir-v1-stateless-replay"
+	statelessInfoC2S           = "paqet-ir-v1-stateless-c2s"
+	statelessInfoS2C           = "paqet-ir-v1-stateless-s2c"
+
+	// Masked cipher negotiation metadata markers (XOR'd with HMAC-derived masks on the wire).
+	statelessMetaMagic0 byte = 0x50 // 'P'
+	statelessMetaMagic1 byte = 0x31 // '1'
+
+	StatelessCipherPrefChaCha20  byte = 0x00
+	StatelessCipherPrefAES128GCM byte = 0x01
+	StatelessCipherPrefAutoAES   byte = 0x02
+	StatelessCipherPrefAutoNoAES byte = 0x03
 )
+
+func encodeClientCipherPref(cipherPref string) byte {
+	switch strings.ToLower(strings.TrimSpace(cipherPref)) {
+	case record.CipherChaCha20Poly1305:
+		return StatelessCipherPrefChaCha20
+	case record.CipherAES128GCM:
+		return StatelessCipherPrefAES128GCM
+	default:
+		if record.HasHardwareAES() {
+			return StatelessCipherPrefAutoAES
+		}
+		return StatelessCipherPrefAutoNoAES
+	}
+}
+
+// NegotiateStatelessCipher deterministically selects the session AEAD cipher for stateless_psk
+// given the server's configured cipher preference and the client's authenticated preference code.
+func NegotiateStatelessCipher(serverCipherPref string, clientPref byte, hasClientMeta bool) string {
+	return negotiateStatelessCipherWithHW(serverCipherPref, clientPref, hasClientMeta, record.HasHardwareAES())
+}
+
+func negotiateStatelessCipherWithHW(serverCipherPref string, clientPref byte, hasClientMeta bool, serverHasAES bool) string {
+	if !hasClientMeta {
+		// Backward compatibility with v1.2 stateless_psk clients that always use ChaCha20-Poly1305.
+		return record.CipherChaCha20Poly1305
+	}
+	switch strings.ToLower(strings.TrimSpace(serverCipherPref)) {
+	case record.CipherAES128GCM:
+		return record.CipherAES128GCM
+	case record.CipherChaCha20Poly1305:
+		return record.CipherChaCha20Poly1305
+	default:
+		// Server is "auto": honor explicit client choice; if both are "auto", pick AES-128-GCM
+		// only when both peers have hardware AES acceleration so heterogeneous CPUs never pay
+		// software-AES penalties or fail to decrypt.
+		switch clientPref {
+		case StatelessCipherPrefAES128GCM:
+			return record.CipherAES128GCM
+		case StatelessCipherPrefChaCha20:
+			return record.CipherChaCha20Poly1305
+		case StatelessCipherPrefAutoAES:
+			if serverHasAES {
+				return record.CipherAES128GCM
+			}
+			return record.CipherChaCha20Poly1305
+		default:
+			return record.CipherChaCha20Poly1305
+		}
+	}
+}
 
 // EncodeStatelessInit builds a TLS 1.3 AppData-wrapped 0-RTT initiation record
 // carrying an ephemeral X25519 client public key (C_pub) for stealth.mode="stateless_psk":
@@ -57,6 +120,12 @@ const (
 //	tag        (16B)      = HMAC-SHA256(psk, "paqet-ir-v1-stateless-auth" || hdr || C_pub || plain_meta || padding)[0:16]
 //	wire                  = hdr || C_pub || (plain_meta XOR mask) || tag || padding
 func EncodeStatelessInit(psk []byte, now time.Time) ([]byte, *ecdh.PrivateKey, error) {
+	return EncodeStatelessInitWithCipher(psk, now, "")
+}
+
+// EncodeStatelessInitWithCipher builds a TLS 1.3 AppData-wrapped 0-RTT initiation record
+// embedding the client's masked cipher preference ("auto", "aes128gcm", or "chacha20poly1305").
+func EncodeStatelessInitWithCipher(psk []byte, now time.Time, cipherPref string) ([]byte, *ecdh.PrivateKey, error) {
 	if len(psk) != PSKLen {
 		return nil, nil, ErrInvalidPSK
 	}
@@ -68,14 +137,14 @@ func EncodeStatelessInit(psk []byte, now time.Time) ([]byte, *ecdh.PrivateKey, e
 	cPub := cPriv.PublicKey().Bytes()
 
 	padLen := randomPadLen(StatelessMinPadLen, StatelessMaxPadLen)
-	payload, err := encodeStatelessInitWithPub(psk, cPub, padLen, now)
+	payload, err := encodeStatelessInitWithPub(psk, cPub, padLen, now, encodeClientCipherPref(cipherPref))
 	if err != nil {
 		return nil, nil, err
 	}
 	return payload, cPriv, nil
 }
 
-func encodeStatelessInitWithPub(psk, cPub []byte, padLen int, now time.Time) ([]byte, error) {
+func encodeStatelessInitWithPub(psk, cPub []byte, padLen int, now time.Time, cipherCode byte) ([]byte, error) {
 	if len(cPub) != StatelessPubKeyLen {
 		return nil, fmt.Errorf("tls13: invalid stateless client public key len %d", len(cPub))
 	}
@@ -86,7 +155,11 @@ func encodeStatelessInitWithPub(psk, cPub []byte, padLen int, now time.Time) ([]
 	var plainMeta [StatelessMetaLen]byte
 	binary.BigEndian.PutUint64(plainMeta[0:8], uint64(now.Unix()))
 	binary.BigEndian.PutUint16(plainMeta[8:10], uint16(padLen))
-	if _, err := rand.Read(plainMeta[10:16]); err != nil {
+	plainMeta[10] = statelessMetaMagic0
+	plainMeta[11] = statelessMetaMagic1
+	plainMeta[12] = cipherCode
+	plainMeta[13] = ^cipherCode
+	if _, err := rand.Read(plainMeta[14:16]); err != nil {
 		return nil, fmt.Errorf("tls13: generate stateless meta entropy: %w", err)
 	}
 
@@ -129,8 +202,15 @@ func encodeStatelessInitWithPub(psk, cPub []byte, padLen int, now time.Time) ([]
 // to be processed), and ok=true. On any failure it returns ok=false so the server silently
 // drops the packet with zero reply bytes.
 func VerifyStatelessInit(psk, payload []byte, now time.Time, window time.Duration, cache *ReplayCache) (*ecdh.PublicKey, int, bool) {
+	pub, _, _, consumed, ok := VerifyStatelessInitWithCipher(psk, payload, now, window, cache)
+	return pub, consumed, ok
+}
+
+// VerifyStatelessInitWithCipher authenticates an incoming 0-RTT stateless_psk initiation record
+// and also extracts the client's masked cipher preference when present.
+func VerifyStatelessInitWithCipher(psk, payload []byte, now time.Time, window time.Duration, cache *ReplayCache) (*ecdh.PublicKey, byte, bool, int, bool) {
 	if len(psk) != PSKLen || len(payload) < StatelessHeaderLen {
-		return nil, 0, false
+		return nil, 0, false, 0, false
 	}
 	if window <= 0 {
 		window = DefaultReplayWindow
@@ -139,16 +219,16 @@ func VerifyStatelessInit(psk, payload []byte, now time.Time, window time.Duratio
 	if payload[0] != statelessRecordTypeAppData ||
 		payload[1] != statelessTLSVersionMajor ||
 		payload[2] != statelessTLSVersionMinor {
-		return nil, 0, false
+		return nil, 0, false, 0, false
 	}
 	recLen := int(binary.BigEndian.Uint16(payload[3:5]))
 	minBodyLen := StatelessPubKeyLen + StatelessMetaLen + StatelessTagLen
 	if recLen < minBodyLen || recLen > minBodyLen+StatelessMaxPadLen {
-		return nil, 0, false
+		return nil, 0, false, 0, false
 	}
 	totalLen := StatelessTLSHeaderLen + recLen
 	if len(payload) < totalLen {
-		return nil, 0, false
+		return nil, 0, false, 0, false
 	}
 
 	hdr := payload[0:StatelessTLSHeaderLen]
@@ -159,7 +239,7 @@ func VerifyStatelessInit(psk, payload []byte, now time.Time, window time.Duratio
 
 	cPubBytes := payload[pubOff:metaOff]
 	if isAllZero(cPubBytes) {
-		return nil, 0, false
+		return nil, 0, false, 0, false
 	}
 
 	mask := computeStatelessMask(psk, cPubBytes)
@@ -170,7 +250,7 @@ func VerifyStatelessInit(psk, payload []byte, now time.Time, window time.Duratio
 
 	padLen := int(binary.BigEndian.Uint16(plainMeta[8:10]))
 	if padLen > StatelessMaxPadLen || StatelessHeaderLen+padLen != totalLen {
-		return nil, 0, false
+		return nil, 0, false, 0, false
 	}
 
 	gotTag := payload[tagOff:padOff]
@@ -179,7 +259,7 @@ func VerifyStatelessInit(psk, payload []byte, now time.Time, window time.Duratio
 
 	// CRITICAL: Constant-time MAC verification BEFORE touching the replay cache.
 	if subtle.ConstantTimeCompare(gotTag, wantTag[:]) != 1 {
-		return nil, 0, false
+		return nil, 0, false, 0, false
 	}
 
 	tsSec := int64(binary.BigEndian.Uint64(plainMeta[0:8]))
@@ -188,22 +268,32 @@ func VerifyStatelessInit(psk, payload []byte, now time.Time, window time.Duratio
 		diff = -diff
 	}
 	if diff > int64(window.Seconds()) {
-		return nil, 0, false
+		return nil, 0, false, 0, false
 	}
 
 	clientPub, err := ecdh.X25519().NewPublicKey(cPubBytes)
 	if err != nil {
-		return nil, 0, false
+		return nil, 0, false, 0, false
 	}
 
 	if cache != nil {
 		rkey := statelessReplayKey(cPubBytes)
 		if !cache.AddIfNew(rkey, now, 2*window) {
-			return nil, 0, false
+			return nil, 0, false, 0, false
 		}
 	}
 
-	return clientPub, totalLen, true
+	var cipherPref byte
+	hasMeta := false
+	if plainMeta[10] == statelessMetaMagic0 &&
+		plainMeta[11] == statelessMetaMagic1 &&
+		plainMeta[13] == ^plainMeta[12] &&
+		plainMeta[12] <= StatelessCipherPrefAutoNoAES {
+		cipherPref = plainMeta[12]
+		hasMeta = true
+	}
+
+	return clientPub, cipherPref, hasMeta, totalLen, true
 }
 
 // EncodeStatelessConfirm generates an ephemeral X25519 server keypair, computes the PFS
@@ -217,11 +307,22 @@ func VerifyStatelessInit(psk, payload []byte, now time.Time, window time.Duratio
 //	tag     (16B)     = HMAC-SHA256(psk, "paqet-ir-v1-stateless-confirm" || hdr || C_pub || S_pub || padding)[0:16]
 //	wire              = hdr || S_pub || tag || padding
 func EncodeStatelessConfirm(psk []byte, clientPub *ecdh.PublicKey) ([]byte, SessionKeys, error) {
+	return EncodeStatelessConfirmWithCipher(psk, clientPub, record.CipherChaCha20Poly1305)
+}
+
+// EncodeStatelessConfirmWithCipher generates an ephemeral X25519 server keypair, derives
+// PFS SessionKeys, and embeds the HMAC-masked chosen AEAD cipher inside the authenticated
+// confirm record so client and server always select the identical cipher.
+func EncodeStatelessConfirmWithCipher(psk []byte, clientPub *ecdh.PublicKey, chosenCipher string) ([]byte, SessionKeys, error) {
 	if len(psk) != PSKLen {
 		return nil, SessionKeys{}, ErrInvalidPSK
 	}
 	if clientPub == nil {
 		return nil, SessionKeys{}, fmt.Errorf("tls13: nil stateless client public key")
+	}
+	normCipher, err := record.NormalizeCipher(chosenCipher)
+	if err != nil {
+		return nil, SessionKeys{}, err
 	}
 
 	sPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -241,6 +342,7 @@ func EncodeStatelessConfirm(psk []byte, clientPub *ecdh.PublicKey) ([]byte, Sess
 	if err != nil {
 		return nil, SessionKeys{}, err
 	}
+	keys.Cipher = normCipher
 
 	padLen := randomPadLen(StatelessMinPadLen, StatelessMaxPadLen)
 	padding := make([]byte, padLen)
@@ -248,6 +350,17 @@ func EncodeStatelessConfirm(psk []byte, clientPub *ecdh.PublicKey) ([]byte, Sess
 		if _, err := rand.Read(padding); err != nil {
 			return nil, SessionKeys{}, fmt.Errorf("tls13: generate stateless confirm padding: %w", err)
 		}
+	}
+	if len(padding) >= 4 {
+		var code byte = StatelessCipherPrefChaCha20
+		if normCipher == record.CipherAES128GCM {
+			code = StatelessCipherPrefAES128GCM
+		}
+		metaMask := computeStatelessConfirmMetaMask(psk, cPubBytes, sPubBytes)
+		padding[0] = statelessMetaMagic0 ^ metaMask[0]
+		padding[1] = statelessMetaMagic1 ^ metaMask[1]
+		padding[2] = code ^ metaMask[2]
+		padding[3] = (^code) ^ metaMask[3]
 	}
 
 	bodyLen := StatelessPubKeyLen + StatelessTagLen + padLen
@@ -325,6 +438,22 @@ func VerifyStatelessConfirm(psk []byte, clientPriv *ecdh.PrivateKey, payload []b
 	if err != nil {
 		return SessionKeys{}, 0, false
 	}
+	keys.Cipher = record.CipherChaCha20Poly1305
+	if len(padding) >= 4 {
+		metaMask := computeStatelessConfirmMetaMask(psk, cPubBytes, sPubBytes)
+		m0 := padding[0] ^ metaMask[0]
+		m1 := padding[1] ^ metaMask[1]
+		m2 := padding[2] ^ metaMask[2]
+		m3 := padding[3] ^ metaMask[3]
+		if m0 == statelessMetaMagic0 && m1 == statelessMetaMagic1 && m3 == ^m2 {
+			switch m2 {
+			case StatelessCipherPrefAES128GCM:
+				keys.Cipher = record.CipherAES128GCM
+			case StatelessCipherPrefChaCha20:
+				keys.Cipher = record.CipherChaCha20Poly1305
+			}
+		}
+	}
 	return keys, totalLen, true
 }
 
@@ -401,6 +530,18 @@ func computeStatelessConfirmTag(psk, hdr, cPub, sPub, padding []byte) [Stateless
 	mac.Sum(sum[:0])
 	var out [StatelessTagLen]byte
 	copy(out[:], sum[:StatelessTagLen])
+	return out
+}
+
+func computeStatelessConfirmMetaMask(psk, cPub, sPub []byte) [4]byte {
+	mac := hmac.New(sha256.New, psk)
+	mac.Write([]byte(statelessConfirmMetaDomain))
+	mac.Write(cPub)
+	mac.Write(sPub)
+	var sum [sha256.Size]byte
+	mac.Sum(sum[:0])
+	var out [4]byte
+	copy(out[:], sum[:4])
 	return out
 }
 

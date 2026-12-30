@@ -21,8 +21,8 @@ StateDirectoryMode=0700
 # Least-privilege Linux networking capabilities and filesystem hardening.
 # ProtectHome=read-only allows Kharej instances to read TLS PEM certificates
 # stored under /root (e.g., acme.sh or Caddy) without granting write access to home dirs.
-CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
-AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_BPF CAP_PERFMON
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN CAP_BPF CAP_PERFMON
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only

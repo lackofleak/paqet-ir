@@ -119,6 +119,7 @@ func (r *CertReloader) reload(force bool) error {
 // ServerOptions configures Kharej-side TLS 1.3 authentication and decoy fallback.
 type ServerOptions struct {
 	PSK             []byte
+	Cipher          string // "auto" (default), "aes128gcm", or "chacha20poly1305"
 	ReplayWindow    time.Duration
 	ReplayCache     *ReplayCache
 	GetCertificate  func(*tls.ClientHelloInfo) (*tls.Certificate, error)
@@ -204,6 +205,7 @@ func ServerAccept(ctx context.Context, conn net.Conn, opts ServerOptions) (Serve
 		if err != nil {
 			return ServerAcceptResult{}, err
 		}
+		keys.Cipher = ResolveTLS13Cipher(opts.Cipher, cs.CipherSuite)
 		return ServerAcceptResult{Authenticated: true, Keys: keys}, nil
 	}
 

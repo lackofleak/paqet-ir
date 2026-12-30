@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,8 @@ import (
 
 	"paqet/internal/irconfig"
 	"paqet/internal/netdisc"
+	"paqet/internal/stealth/desync"
+	"paqet/internal/stealth/record"
 )
 
 // Status represents the outcome severity of a single diagnostic check.
@@ -39,9 +42,14 @@ const (
 	checkNameConfigSec    = "Config & Security"
 	checkNameNetOffloads  = "Network Discovery & NIC Offloads"
 	checkNameTLSFallback  = "TLS Certificate, SNI & Fallback"
-	checkNamePortConflict = "Port Conflict Audit"
-	checkNameFirewall     = "Firewall Audit"
-	checkNameLiveProbe    = "Active Live Probe"
+	checkNamePortConflict   = "Port Conflict Audit"
+	checkNameFirewall       = "Firewall Audit"
+	checkNameLiveProbe      = "Active Live Probe"
+	checkNameEvadeAFPacket  = "Evade: AF_PACKET TPACKET_V3"
+	checkNameEvadeCrypto    = "Evade: Hardware Crypto Acceleration"
+	checkNameEvadeRSTGuard  = "Evade: Kernel RST Guard"
+	checkNameEvadeDesync    = "Evade: Anti-DPI Desync Strategies"
+	checkNameEvadeMultiPath = "Evade: Dual-Stack & IPv6 /64 Multi-Path"
 )
 
 // CheckResult is a single structured diagnostic finding with optional details and remediation.
@@ -53,14 +61,31 @@ type CheckResult struct {
 	Remediation string `json:"remediation,omitempty"`
 }
 
+// EvadeReadiness summarizes v3.0 S-Tier evasion capabilities for JSON consumers of `doctor --evade`.
+type EvadeReadiness struct {
+	AFPacketReady    bool     `json:"af_packet_ready"`
+	CapNetRaw        bool     `json:"cap_net_raw"`
+	HardwareAES      bool     `json:"hardware_aes"`
+	PreferredCipher  string   `json:"preferred_cipher"`
+	KernelRelease    string   `json:"kernel_release,omitempty"`
+	EBPFTCXReady     bool     `json:"ebpf_tcx_ready"`
+	RSTGuardBackend  string   `json:"rst_guard_backend"`
+	DesyncStrategies []string `json:"desync_strategies"`
+	ConfiguredDesync string   `json:"configured_desync,omitempty"`
+	DualStackReady   bool     `json:"dual_stack_ready"`
+	IPv6Slash64Ready bool     `json:"ipv6_slash64_ready"`
+	MultiPathReady   bool     `json:"multipath_ready"`
+}
+
 // Report aggregates all check outcomes for a single paqet-ir instance.
 type Report struct {
-	Instance string        `json:"instance"`
-	Role     string        `json:"role"`
-	Passed   int           `json:"passed"`
-	Warned   int           `json:"warned"`
-	Failed   int           `json:"failed"`
-	Checks   []CheckResult `json:"checks"`
+	Instance string          `json:"instance"`
+	Role     string          `json:"role"`
+	Passed   int             `json:"passed"`
+	Warned   int             `json:"warned"`
+	Failed   int             `json:"failed"`
+	Checks   []CheckResult   `json:"checks"`
+	Evade    *EvadeReadiness `json:"evade,omitempty"`
 }
 
 // HasFailures reports whether any diagnostic check returned FAIL.
@@ -163,6 +188,30 @@ func (p PrivilegesInfo) HasNetAdmin() bool {
 	return p.EffectiveUID == 0
 }
 
+// HasBPF reports whether the process effectively holds CAP_BPF.
+func (p PrivilegesInfo) HasBPF() bool {
+	if p.HasCapEff {
+		return (p.CapEff & (uint64(1) << unix.CAP_BPF)) != 0
+	}
+	return p.EffectiveUID == 0
+}
+
+// HasPerfmon reports whether the process effectively holds CAP_PERFMON.
+func (p PrivilegesInfo) HasPerfmon() bool {
+	if p.HasCapEff {
+		return (p.CapEff & (uint64(1) << unix.CAP_PERFMON)) != 0
+	}
+	return p.EffectiveUID == 0
+}
+
+// HasSysAdmin reports whether the process effectively holds CAP_SYS_ADMIN.
+func (p PrivilegesInfo) HasSysAdmin() bool {
+	if p.HasCapEff {
+		return (p.CapEff & (uint64(1) << unix.CAP_SYS_ADMIN)) != 0
+	}
+	return p.EffectiveUID == 0
+}
+
 // NICOffloadInfo holds GRO/GSO/TSO feature states for a single Linux network interface.
 type NICOffloadInfo struct {
 	Interface string
@@ -177,12 +226,12 @@ type ListeningSocket struct {
 	Addr     netip.AddrPort // Unmapped IPv4 or IPv6 local endpoint
 }
 
-// SystemInspector abstracts Linux OS, capability, library, netdisc, offload, TLS,
+// SystemInspector abstracts Linux OS, capability, AF_PACKET, netdisc, offload, TLS,
 // socket, and dial probes so every check is unit-testable without root or live network.
 type SystemInspector interface {
 	KernelRelease() (string, error)
 	Privileges() (PrivilegesInfo, error)
-	CheckLibpcap() (string, error)
+	CheckAFPacket() (string, error)
 	DiscoverNetwork(ctx context.Context, opts netdisc.Options) (netdisc.LinkSnapshot, error)
 	NICOffloads(iface string) (NICOffloadInfo, error)
 	LoadX509KeyPair(certFile, keyFile string) (tls.Certificate, error)
@@ -194,16 +243,19 @@ type SystemInspector interface {
 // Options configures a doctor diagnostic run. All fields are optional; nil probes
 // default to live Linux host inspection.
 type Options struct {
-	Live      bool
-	Timeout   time.Duration
-	Firewall  FirewallVerifier
-	LiveProbe LiveProber
-	Sys       SystemInspector
+	Live        bool
+	Evade       bool
+	Timeout     time.Duration
+	Firewall    FirewallVerifier
+	LiveProbe   LiveProber
+	Sys         SystemInspector
+	HardwareAES *bool // Optional test override for record.HasHardwareAES()
 }
 
 // Run executes the preflight diagnostic suite against cfg and returns a structured Report.
+// When opts.Evade is true, cfg may be nil to execute host-level S-Tier evasion readiness checks.
 func Run(ctx context.Context, cfg *irconfig.Config, opts Options) (*Report, error) {
-	if cfg == nil {
+	if cfg == nil && !opts.Evade {
 		return nil, errors.New("doctor: config must not be nil")
 	}
 	if ctx == nil {
@@ -220,10 +272,28 @@ func Run(ctx context.Context, cfg *irconfig.Config, opts Options) (*Report, erro
 		sys = NewLinuxSystemInspector()
 	}
 
+	if cfg == nil {
+		rep := &Report{
+			Instance: "host",
+			Role:     "evade",
+			Checks:   make([]CheckResult, 0, 5),
+		}
+		discCtx, cancel := context.WithTimeout(ctx, timeout)
+		snapVal, discErr := sys.DiscoverNetwork(discCtx, netdisc.Options{Mode: irconfig.ModeDual})
+		cancel()
+		var snap *netdisc.LinkSnapshot
+		if discErr == nil {
+			s := snapVal.Clone()
+			snap = &s
+		}
+		appendEvadeChecks(cfg, snap, discErr, sys, opts, rep)
+		return rep, nil
+	}
+
 	rep := &Report{
 		Instance: cfg.Instance,
 		Role:     cfg.Role,
-		Checks:   make([]CheckResult, 0, 7),
+		Checks:   make([]CheckResult, 0, 12),
 	}
 
 	// 1. OS & Privileges
@@ -252,6 +322,11 @@ func Run(ctx context.Context, cfg *irconfig.Config, opts Options) (*Report, erro
 			prober = NewDefaultLiveProber()
 		}
 		rep.addCheck(checkLiveProbe(ctx, cfg, snap, prober, timeout))
+	}
+
+	// 8. Optional S-Tier Evasion Readiness (--evade)
+	if opts.Evade {
+		appendEvadeChecks(cfg, snap, nil, sys, opts, rep)
 	}
 
 	return rep, nil
@@ -294,16 +369,16 @@ func checkOSAndPrivileges(sys SystemInspector) CheckResult {
 		if len(missing) > 0 {
 			failures = append(failures, fmt.Sprintf("missing required Linux capabilities: %s", strings.Join(missing, ", ")))
 			remediations = append(remediations,
-				"Run as root, grant capabilities via 'setcap cap_net_raw,cap_net_admin=eip /usr/local/bin/paqet-ir', or use systemd AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN.")
+				"Run as root, grant capabilities via 'setcap cap_net_raw,cap_net_admin,cap_bpf,cap_perfmon=eip /usr/local/bin/paqet-ir', or use systemd AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN CAP_BPF CAP_PERFMON.")
 		}
 	}
 
-	pcapPath, pcapErr := sys.CheckLibpcap()
-	if pcapErr != nil {
-		failures = append(failures, fmt.Sprintf("libpcap unavailable: %v", pcapErr))
-		remediations = append(remediations, "Install libpcap runtime library (e.g., 'apt-get install -y libpcap0.8').")
+	afInfo, afErr := sys.CheckAFPacket()
+	if afErr != nil {
+		failures = append(failures, fmt.Sprintf("AF_PACKET (TPACKET_V3) unavailable: %v", afErr))
+		remediations = append(remediations, "Ensure Linux kernel >= 3.2 with CONFIG_PACKET=y and CAP_NET_RAW capability (pure-Go AF_PACKET requires no libpcap).")
 	} else {
-		details = append(details, fmt.Sprintf("libpcap=%s", pcapPath))
+		details = append(details, fmt.Sprintf("af_packet=%s", afInfo))
 	}
 
 	if len(failures) > 0 {
@@ -312,7 +387,7 @@ func checkOSAndPrivileges(sys SystemInspector) CheckResult {
 			Status:      StatusFail,
 			Summary:     strings.Join(failures, "; "),
 			Details:     strings.Join(details, "; "),
-			Remediation: strings.Join(remediations, " "),
+			Remediation: strings.Join(dedupeStrings(remediations), " "),
 		}
 	}
 	if len(warnings) > 0 {
@@ -327,7 +402,7 @@ func checkOSAndPrivileges(sys SystemInspector) CheckResult {
 	return CheckResult{
 		Name:    checkNameOSPrivs,
 		Status:  StatusPass,
-		Summary: fmt.Sprintf("Linux %s, CAP_NET_RAW+CAP_NET_ADMIN present, libpcap ready", strings.TrimSpace(kernel)),
+		Summary: fmt.Sprintf("Linux %s, CAP_NET_RAW+CAP_NET_ADMIN present, AF_PACKET TPACKET_V3 ready", strings.TrimSpace(kernel)),
 		Details: strings.Join(details, "; "),
 	}
 }
@@ -1111,4 +1186,298 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func appendEvadeChecks(
+	cfg *irconfig.Config,
+	snap *netdisc.LinkSnapshot,
+	discErr error,
+	sys SystemInspector,
+	opts Options,
+	rep *Report,
+) {
+	ev := &EvadeReadiness{}
+
+	// 1. Pure-Go AF_PACKET TPACKET_V3 / CAP_NET_RAW readiness
+	priv, pErr := sys.Privileges()
+	hasNetRaw := pErr == nil && priv.HasNetRaw()
+	hasNetAdmin := pErr == nil && priv.HasNetAdmin()
+	afInfo, afErr := sys.CheckAFPacket()
+	ev.CapNetRaw = hasNetRaw
+	ev.AFPacketReady = hasNetRaw && afErr == nil
+
+	switch {
+	case pErr != nil:
+		rep.addCheck(CheckResult{
+			Name:        checkNameEvadeAFPacket,
+			Status:      StatusFail,
+			Summary:     fmt.Sprintf("Unable to verify CAP_NET_RAW privileges: %v", pErr),
+			Remediation: "Ensure /proc/self/status is readable and grant CAP_NET_RAW.",
+		})
+	case !hasNetRaw:
+		rep.addCheck(CheckResult{
+			Name:        checkNameEvadeAFPacket,
+			Status:      StatusFail,
+			Summary:     "CAP_NET_RAW missing; pure-Go AF_PACKET TPACKET_V3 raw transport unavailable",
+			Details:     fmt.Sprintf("euid=%d CAP_NET_RAW=false", priv.EffectiveUID),
+			Remediation: "Run as root or grant capabilities via 'setcap cap_net_raw,cap_net_admin=eip /usr/local/bin/paqet-ir'.",
+		})
+	case afErr != nil:
+		rep.addCheck(CheckResult{
+			Name:        checkNameEvadeAFPacket,
+			Status:      StatusFail,
+			Summary:     fmt.Sprintf("AF_PACKET TPACKET_V3 probe failed: %v", afErr),
+			Details:     "CAP_NET_RAW=true",
+			Remediation: "Verify Linux kernel >= 3.2 with CONFIG_PACKET=y (pure-Go AF_PACKET requires zero libpcap).",
+		})
+	default:
+		rep.addCheck(CheckResult{
+			Name:    checkNameEvadeAFPacket,
+			Status:  StatusPass,
+			Summary: "Pure-Go AF_PACKET TPACKET_V3 ready (CAP_NET_RAW present, zero libpcap)",
+			Details: fmt.Sprintf("CAP_NET_RAW=true; %s", afInfo),
+		})
+	}
+
+	// 2. Hardware Crypto Acceleration (record.HasHardwareAES() -> AES-128-GCM vs ChaCha20-Poly1305)
+	hwAES := record.HasHardwareAES()
+	if opts.HardwareAES != nil {
+		hwAES = *opts.HardwareAES
+	}
+	ev.HardwareAES = hwAES
+	var cryptoSummary string
+	if hwAES {
+		ev.PreferredCipher = "AES-128-GCM (HW AES)"
+		cryptoSummary = "Hardware AES acceleration available -> AES-128-GCM (HW AES)"
+	} else {
+		ev.PreferredCipher = "ChaCha20-Poly1305"
+		cryptoSummary = "No hardware AES acceleration -> ChaCha20-Poly1305"
+	}
+	cryptoDetail := fmt.Sprintf("has_hardware_aes=%t auto_cipher=%s", hwAES, ev.PreferredCipher)
+	if cfg != nil {
+		cryptoDetail += fmt.Sprintf(" configured_cipher=%s", cfg.Stealth.EffectiveCipher())
+	}
+	rep.addCheck(CheckResult{
+		Name:    checkNameEvadeCrypto,
+		Status:  StatusPass,
+		Summary: cryptoSummary,
+		Details: cryptoDetail,
+	})
+
+	// 3. Kernel RST Guard Readiness (eBPF TCX kernel >= 6.6 + CAP_BPF + CAP_PERFMON vs nftables fallback)
+	kernelRel, kErr := sys.KernelRelease()
+	kernelRel = strings.TrimSpace(kernelRel)
+	ev.KernelRelease = kernelRel
+	major, minor, parsedKernel := parseKernelMajorMinor(kernelRel)
+	ebpfKernelOK := kErr == nil && parsedKernel && (major > 6 || (major == 6 && minor >= 6))
+	hasEBPFCaps := pErr == nil && hasNetAdmin && ((priv.HasBPF() && priv.HasPerfmon()) || priv.HasSysAdmin())
+	ebpfTCXReady := ebpfKernelOK && hasEBPFCaps
+	ev.EBPFTCXReady = ebpfTCXReady
+	if ebpfTCXReady {
+		ev.RSTGuardBackend = "ebpf_tcx"
+	} else {
+		ev.RSTGuardBackend = "nftables"
+	}
+
+	requestedBackend := irconfig.FirewallBackendAuto
+	if cfg != nil {
+		requestedBackend = cfg.Firewall.EffectiveBackend()
+	}
+
+	switch {
+	case !hasNetAdmin:
+		rep.addCheck(CheckResult{
+			Name:        checkNameEvadeRSTGuard,
+			Status:      StatusFail,
+			Summary:     "CAP_NET_ADMIN missing; cannot attach eBPF TCX guard or manage nftables RST suppression",
+			Details:     fmt.Sprintf("kernel=%s ebpf_tcx_supported=%t requested_backend=%s", nonEmptyStr(kernelRel, "unknown"), ebpfKernelOK, requestedBackend),
+			Remediation: "Grant CAP_NET_ADMIN (or run as root / systemd AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN CAP_BPF CAP_PERFMON).",
+		})
+	case ebpfTCXReady:
+		rep.addCheck(CheckResult{
+			Name:    checkNameEvadeRSTGuard,
+			Status:  StatusPass,
+			Summary: fmt.Sprintf("eBPF TCX egress guard ready (kernel %s >= 6.6); nftables fallback available", kernelRel),
+			Details: fmt.Sprintf("kernel=%s ebpf_tcx_ready=true cap_bpf=%t cap_perfmon=%t fallback=nftables configured_backend=%s", kernelRel, priv.HasBPF(), priv.HasPerfmon(), requestedBackend),
+		})
+	case ebpfKernelOK && !hasEBPFCaps:
+		if requestedBackend == irconfig.FirewallBackendEBPF {
+			rep.addCheck(CheckResult{
+				Name:        checkNameEvadeRSTGuard,
+				Status:      StatusFail,
+				Summary:     fmt.Sprintf("firewall.backend=ebpf requires CAP_BPF + CAP_PERFMON on Linux %s", kernelRel),
+				Details:     fmt.Sprintf("kernel=%s ebpf_tcx_ready=false cap_bpf=%t cap_perfmon=%t fallback=nftables", kernelRel, priv.HasBPF(), priv.HasPerfmon()),
+				Remediation: "Add CAP_BPF CAP_PERFMON to systemd CapabilityBoundingSet/AmbientCapabilities (zero CAP_SYS_ADMIN required) or set firewall.backend to \"auto\" or \"nftables\".",
+			})
+		} else {
+			rep.addCheck(CheckResult{
+				Name:        checkNameEvadeRSTGuard,
+				Status:      StatusWarn,
+				Summary:     fmt.Sprintf("Kernel %s >= 6.6 supports eBPF TCX, but CAP_BPF/CAP_PERFMON missing; automatic nftables fallback ready", kernelRel),
+				Details:     fmt.Sprintf("kernel=%s ebpf_tcx_ready=false cap_bpf=%t cap_perfmon=%t active_fallback=nftables configured_backend=%s", kernelRel, priv.HasBPF(), priv.HasPerfmon(), requestedBackend),
+				Remediation: "Grant CAP_BPF CAP_PERFMON in systemd CapabilityBoundingSet and AmbientCapabilities to enable zero-RST eBPF TCX without CAP_SYS_ADMIN.",
+			})
+		}
+	case requestedBackend == irconfig.FirewallBackendEBPF:
+		rep.addCheck(CheckResult{
+			Name:        checkNameEvadeRSTGuard,
+			Status:      StatusFail,
+			Summary:     fmt.Sprintf("firewall.backend=ebpf requires Linux kernel >= 6.6 (detected %s)", nonEmptyStr(kernelRel, "unknown")),
+			Details:     fmt.Sprintf("kernel=%s ebpf_tcx_ready=false fallback=nftables", nonEmptyStr(kernelRel, "unknown")),
+			Remediation: "Upgrade kernel to >= 6.6 for eBPF TCX or set firewall.backend to \"auto\" or \"nftables\".",
+		})
+	default:
+		rep.addCheck(CheckResult{
+			Name:        checkNameEvadeRSTGuard,
+			Status:      StatusWarn,
+			Summary:     fmt.Sprintf("Kernel %s < 6.6: eBPF TCX unavailable; automatic nftables fallback ready", nonEmptyStr(kernelRel, "unknown")),
+			Details:     fmt.Sprintf("kernel=%s ebpf_tcx_ready=false active_fallback=nftables configured_backend=%s", nonEmptyStr(kernelRel, "unknown"), requestedBackend),
+			Remediation: "Upgrade to Linux kernel >= 6.6 to unlock zero-overhead eBPF TCX egress RST suppression.",
+		})
+	}
+
+	// 4. Available Desync Strategies
+	strategies := []string{
+		desync.StrategyNone,
+		desync.StrategySplitDisorder,
+		desync.StrategyTTLPoison,
+		irconfig.StealthModeStatelessPSK,
+		desync.StrategyCustomFlags,
+		desync.StrategyAuto,
+	}
+	ev.DesyncStrategies = strategies
+	desyncSummary := "Available strategies: none, split_disorder, ttl_poison, stateless_psk, custom_flags, auto (Auto-Puncher)"
+	desyncDetail := "auto_puncher_cascade=tls13_real(none) -> split_disorder -> ttl_poison -> stateless_psk -> custom_flags"
+	if cfg != nil {
+		ev.ConfiguredDesync = cfg.Stealth.Desync.EffectiveStrategy()
+		desyncDetail = fmt.Sprintf("configured_strategy=%s stealth_mode=%s; %s",
+			ev.ConfiguredDesync, cfg.Stealth.Mode, desyncDetail)
+	}
+	rep.addCheck(CheckResult{
+		Name:    checkNameEvadeDesync,
+		Status:  StatusPass,
+		Summary: desyncSummary,
+		Details: desyncDetail,
+	})
+
+	// 5. Dual-Stack / IPv6 /64 Multi-Path readiness from config/host
+	hasV4 := snap != nil && snap.IPv4 != nil
+	hasV6 := snap != nil && snap.IPv6 != nil
+	dualStack := hasV4 && hasV6
+	ipv6Slash64 := hasV6 && snap.IPv6.SupportsIPv6Rotation()
+
+	var cfgRotationPrefix bool
+	if cfg != nil && strings.TrimSpace(cfg.Network.IPv6RotationCIDR) != "" {
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(cfg.Network.IPv6RotationCIDR)); err == nil && pfx.Addr().Is6() && pfx.Bits() <= 64 {
+			cfgRotationPrefix = true
+		}
+	}
+	if !ipv6Slash64 && hasV6 && cfgRotationPrefix {
+		ipv6Slash64 = true
+	}
+
+	ev.DualStackReady = dualStack
+	ev.IPv6Slash64Ready = ipv6Slash64
+	ev.MultiPathReady = dualStack || ipv6Slash64
+
+	var mpDetails []string
+	if snap != nil {
+		if snap.IPv4 != nil {
+			mpDetails = append(mpDetails, fmt.Sprintf("ipv4=%s (%s)", snap.IPv4.LocalIP, snap.IPv4.InterfaceName))
+		} else {
+			mpDetails = append(mpDetails, "ipv4=unavailable")
+		}
+		if snap.IPv6 != nil {
+			mpDetails = append(mpDetails, fmt.Sprintf("ipv6=%s/%d (%s)", snap.IPv6.LocalIP, snap.IPv6.PrefixLen, snap.IPv6.InterfaceName))
+		} else {
+			mpDetails = append(mpDetails, "ipv6=unavailable")
+		}
+	} else if discErr != nil {
+		mpDetails = append(mpDetails, fmt.Sprintf("network_discovery_err=%v", discErr))
+	}
+	if cfg != nil {
+		mpDetails = append(mpDetails, fmt.Sprintf("config_mode=%s multipath=%s ipv6_stripes=%d bond_dual_stack=%t",
+			cfg.Network.Mode, cfg.Network.Multipath.EffectiveMode(), cfg.Network.Multipath.EffectiveIPv6Stripes(), cfg.Network.Multipath.BondDualStack))
+	}
+
+	switch {
+	case snap == nil:
+		rep.addCheck(CheckResult{
+			Name:        checkNameEvadeMultiPath,
+			Status:      StatusWarn,
+			Summary:     "Unable to probe host dual-stack / IPv6 /64 multi-path readiness",
+			Details:     strings.Join(mpDetails, "; "),
+			Remediation: "Verify host IPv4/IPv6 default routes and re-run doctor --evade.",
+		})
+	case dualStack && ipv6Slash64:
+		rep.addCheck(CheckResult{
+			Name:    checkNameEvadeMultiPath,
+			Status:  StatusPass,
+			Summary: "Dual-Stack (IPv4+IPv6) and IPv6 /64 striping ready for Active-Active Multi-Path",
+			Details: strings.Join(mpDetails, "; "),
+		})
+	case dualStack:
+		rep.addCheck(CheckResult{
+			Name:    checkNameEvadeMultiPath,
+			Status:  StatusPass,
+			Summary: "Dual-Stack (IPv4+IPv6) ready for Active-Active Multi-Path (single-host IPv6, no /64 striping)",
+			Details: strings.Join(mpDetails, "; "),
+		})
+	case ipv6Slash64:
+		rep.addCheck(CheckResult{
+			Name:    checkNameEvadeMultiPath,
+			Status:  StatusPass,
+			Summary: "IPv6 /64 prefix ready for Multi-IPv6 Active-Active striping (IPv4 unavailable)",
+			Details: strings.Join(mpDetails, "; "),
+		})
+	default:
+		rep.addCheck(CheckResult{
+			Name:        checkNameEvadeMultiPath,
+			Status:      StatusWarn,
+			Summary:     "Single-stack link without IPv6 /64 prefix; Active-Active Multi-Path unavailable",
+			Details:     strings.Join(mpDetails, "; "),
+			Remediation: "Provision dual-stack (IPv4 + IPv6) or a routed IPv6 /64 subnet to enable Active-Active Multi-Path striping.",
+		})
+	}
+
+	rep.Evade = ev
+}
+
+// parseKernelMajorMinor extracts the leading major.minor version integers from a Linux
+// kernel release string such as "6.8.0-149-generic" or "5.15.148".
+func parseKernelMajorMinor(rel string) (major, minor int, ok bool) {
+	rel = strings.TrimSpace(rel)
+	if rel == "" {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(rel, ".", 3)
+	if len(parts) < 2 {
+		return 0, 0, false
+	}
+	majStr := leadingDigits(parts[0])
+	minStr := leadingDigits(parts[1])
+	if majStr == "" || minStr == "" {
+		return 0, 0, false
+	}
+	maj, err1 := strconv.Atoi(majStr)
+	min, err2 := strconv.Atoi(minStr)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return maj, min, true
+}
+
+func leadingDigits(s string) string {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	return s[:i]
+}
+
+func nonEmptyStr(val, fallback string) string {
+	if strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	return val
 }

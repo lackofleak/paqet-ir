@@ -824,17 +824,32 @@ func TestE2E_FullStackLoopbackToLoopback(t *testing.T) {
 			}
 			want := append([]byte("echo:"), payload...)
 
-			_ = udpConn.SetDeadline(time.Now().Add(5 * time.Second))
-			if _, err := udpConn.Write(payload); err != nil {
-				t.Fatalf("udp write #%d (%d B): %v", i, sz, err)
+			var got []byte
+			for attempt := 0; attempt < 5; attempt++ {
+				_ = udpConn.SetDeadline(time.Now().Add(400 * time.Millisecond))
+				if _, err := udpConn.Write(payload); err != nil {
+					t.Fatalf("udp write #%d (%d B): %v", i, sz, err)
+				}
+				n, err := udpConn.Read(readBuf)
+				if err != nil {
+					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+						// Expected occasionally on a 2.5% lossy wire under unreliable datagram bypass.
+						continue
+					}
+					t.Fatalf("udp read #%d (%d B): %v", i, sz, err)
+				}
+				got = append([]byte(nil), readBuf[:n]...)
+				break
 			}
-			n, err := udpConn.Read(readBuf)
-			if err != nil {
-				t.Fatalf("udp read #%d (%d B): %v", i, sz, err)
+			if got == nil {
+				t.Fatalf("udp read #%d (%d B): timed out after retries", i, sz)
 			}
-			if !bytes.Equal(readBuf[:n], want) {
-				t.Fatalf("udp datagram #%d (%d B) mismatch: got %d bytes, want %d bytes", i, sz, n, len(want))
+			if !bytes.Equal(got, want) {
+				t.Fatalf("udp datagram #%d (%d B) mismatch: got %d bytes, want %d bytes", i, sz, len(got), len(want))
 			}
+		}
+		if ps := poolMgr.Stats(); ps.UDPBypassPackets == 0 {
+			t.Fatalf("expected unreliable UDP bypass packets > 0, got 0")
 		}
 	})
 

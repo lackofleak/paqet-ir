@@ -33,9 +33,11 @@ const (
 )
 
 var (
-	ErrAlreadyStarted   = errors.New("bridge: already started")
-	ErrClosed           = errors.New("bridge: closed")
-	ErrDatagramTooLarge = errors.New("bridge: datagram payload exceeds 65535 bytes")
+	ErrAlreadyStarted      = errors.New("bridge: already started")
+	ErrClosed              = errors.New("bridge: closed")
+	ErrDatagramTooLarge    = errors.New("bridge: datagram payload exceeds 65535 bytes")
+	ErrDatagramOversize    = errors.New("bridge: datagram exceeds bypass payload MTU")
+	ErrDatagramUnsupported = errors.New("bridge: peer or transport does not support UDP datagram bypass")
 )
 
 // StreamOpener opens a tunneled stream for a given protocol ("tcp" or "udp")
@@ -43,6 +45,21 @@ var (
 // dependency on internal/pool.
 type StreamOpener interface {
 	OpenStream(ctx context.Context, proto, target string) (net.Conn, error)
+}
+
+// DatagramConn represents a registered unreliable UDP datagram bypass flow
+// with automatic reliable stream fallback for oversized payloads.
+type DatagramConn interface {
+	SendDatagram(payload []byte) error
+	RecvDatagram(ctx context.Context) ([]byte, error)
+	MaxDatagramPayload() int
+	Close() error
+}
+
+// DatagramOpener is optionally implemented by StreamOpener (e.g. *pool.PoolManager)
+// to open zero-HoL unreliable UDP datagram bypass flows.
+type DatagramOpener interface {
+	OpenDatagramFlow(ctx context.Context, target string) (DatagramConn, error)
 }
 
 // StreamOpenerFunc adapts a function to StreamOpener.

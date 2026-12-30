@@ -1,5 +1,5 @@
 # =============================================================================
-# paqet-ir — Iran (Relay / Client Node) Example Configuration
+# paqet-ir v2.0.0 — Iran (Relay / Client Node) Example Configuration
 # =============================================================================
 # Copy to /etc/paqet-ir/<instance>.yaml (chmod 0600, root:root) and replace
 # all placeholder values before starting the service.
@@ -11,11 +11,18 @@
 # =============================================================================
 
 role: "iran"
-instance: "edge-eu"             # Unique slug ^[a-z0-9][a-z0-9_-]{0,31}$ (isolates systemd unit & nftables table)
+instance: "edge-eu"             # Unique slug ^[a-z0-9][a-z0-9_-]{0,31}$ (isolates systemd unit & firewall guard)
+
+firewall:
+  # Kernel TCP RST suppression backend:
+  #   "auto"     — (default) pure-Go eBPF TCX egress guard on Linux >= 6.6 (CAP_BPF/CAP_PERFMON), auto-fallback to nftables
+  #   "ebpf"     — require pure-Go eBPF TCX egress guard
+  #   "nftables" — isolated per-instance nftables table only
+  backend: "auto"
 
 network:
   interface: "auto"             # "auto" discovers default-route NIC(s) via netlink (split-NIC safe), or set e.g. "eth0"
-  mode: "dual"                  # "dual" (IPv6 + IPv4 failover) | "ipv6" | "ipv4"
+  mode: "dual"                  # "dual" (IPv6 + IPv4 failover/bonding) | "ipv6" | "ipv4"
   prefer_ipv6: true             # Preferred family when mode is "dual" (false = prefer IPv4)
   local_ipv4: "auto"            # "auto" or explicit static public IPv4 (e.g. "203.0.113.10")
   local_ipv6: "auto"            # "auto" or explicit static public IPv6 (e.g. "2001:db8:1::10")
@@ -24,11 +31,17 @@ network:
   tunnel_port: 9443             # Unoccupied TCP port — must match Foreign network.tunnel_port
   # ipv6_rotation_cidr: "2001:db8:1::/64"  # Optional: only if Iran VPS has a routed /64 IPv6 prefix
   mtu_ipv4: 1320
-  mtu_ipv6: 1200                # Conservative default to prevent IPv6 RA jumbo-MTU blackholing
+  mtu_ipv6: 1200                # Conservative base MTU; PLPMTUD probes higher safely when enabled
   failover:
     probe_interval: "5s"
     down_threshold: 3
     recover_cooldown: "60s"
+  # Active-Active Multi-Path & Dual-Stack / IPv6 /64 Striping (requires transport.engine: "v2"):
+  multipath:
+    enabled: false              # Set true to enable active-active multi-path scheduling
+    mode: "auto"                # "off" | "auto" | "stripe" | "redundant"
+    ipv6_stripes: 1             # 1..4 distinct source IPs from ipv6_rotation_cidr
+    bond_dual_stack: false      # Set true with mode: "dual" to bond IPv6 + IPv4 simultaneously
 
 stealth:
   # Wire stealth mode:
@@ -36,6 +49,11 @@ stealth:
   #   "tls13_real"    — full Linux Shadow TCP + real uTLS TLS 1.3 handshake + masked SessionID auth
   #   "stateless_psk" — zero-SYN, zero-ClientHello survival mode with ephemeral X25519 PFS + HKDF-SHA256
   mode: "auto"
+  # AEAD wire cipher (auto-negotiated in v2.0.0):
+  #   "auto"             — prefers hardware AES-128-GCM (AES-NI / ARMv8) when available, else ChaCha20-Poly1305
+  #   "aes128gcm"        — force AES-128-GCM
+  #   "chacha20poly1305" — force ChaCha20-Poly1305
+  cipher: "auto"
   sni: "tunnel.example.com"     # Must match Foreign certificate CN/SAN (optional in pure stateless_psk)
   utls_fingerprint: "chrome"    # "chrome" | "firefox" | "safari" | "randomized"
 
@@ -47,6 +65,17 @@ stealth:
   initial_pad_packets: 8        # Randomized padding on initial packets to disrupt size-based DPI classifiers
   pad_min_bytes: 32
   pad_max_bytes: 256
+  # Anti-ML-DPI burst record coalescing & smart control-packet padding:
+  record_coalesce: "auto"       # "auto" (default) | "off"
+  coalesce_max_segments: 3      # 2..4 segments per coalesced TLS record
+  control_pad_max_bytes: 64     # Randomized padding on small (<256B) packets (0 disables)
+  # Programmable raw-packet DPI desync engine & 5-step Auto-Puncher:
+  desync:
+    strategy: "none"            # "none" (default) | "auto" (5-step Auto-Puncher) | "split_disorder" | "ttl_poison" | "custom_flags"
+    # poison_ttl: 5             # Decoy TTL/HopLimit for ttl_poison (1..16, default 5)
+    # poison_mode: "ttl"        # "ttl" (default) | "badsum"
+    # split_offset: 0           # 0 = auto-SNI split; >0 = explicit byte offset
+    # flag_schedule: ["PA", "A", "FPA", "PA+ECE"]  # Used with strategy: "custom_flags"
   idle:
     zero_chatter: true          # Emits 0 wire packets when idle; lazy-wakes on first connection, closes via clean FIN
     idle_close_min: "90s"
@@ -56,20 +85,27 @@ stealth:
   rst_canary: true              # Fail-closed outbound RST-leak detector on every active NIC (keep true)
 
 pool:
-  sessions: 2                   # Concurrent KCP+smux sessions (1..8)
+  sessions: 2                   # Concurrent transport sessions (1..8)
   rotate_min_duration: "20m"    # Randomized proactive session rotation window
   rotate_max_duration: "45m"
   rotate_max_bytes: 536870912   # Rotate session after 512 MiB transferred (0 disables)
 
 transport:
-  # Built-in WAN-calibrated KCP profiles (MUST match Foreign profile when using FEC!):
-  #   "eco"        — metered links (wnd=256, no FEC, lowest bandwidth tax)
-  #   "balanced"   — recommended daily default (wnd=1024, no FEC)
-  #   "throughput" — peak bulk speed on high-BDP links (wnd=2048, no FEC)
-  #   "gaming"     — low jitter + 4:1 Reed-Solomon FEC (TCP & UDP)
-  #   "rescue"     — severe loss/throttling with 10:3 Reed-Solomon FEC
+  # Transport engine (must match Foreign server):
+  #   "v2"         — (default) native irproto v2 (6B header, BBR pacing, 512-bit SACK, Adaptive FEC, 3-tier QoS)
+  #   "legacy_kcp" — v1.x KCP + smux compatibility mode
+  engine: "v2"
+  # Built-in WAN-calibrated profiles (MUST match Foreign profile when using FEC!):
+  #   "eco"        — metered links (lowest bandwidth tax)
+  #   "balanced"   — recommended daily default
+  #   "throughput" — peak bulk speed on high-BDP links
+  #   "gaming"     — low jitter + 4:1 FEC (TCP & UDP)
+  #   "rescue"     — severe loss/throttling with 10:3 FEC (locks PLPMTUD off)
   #   "custom"     — starts from balanced + explicit transport.kcp overrides
   profile: "balanced"
+  udp_mode: "datagram"          # "datagram" (default: zero-HoL unreliable UDP bypass) | "stream"
+  pacing_enabled: true          # Event-driven BBR delivery-rate pacing (default true)
+  plpmtud_enabled: true         # Blackhole-proof RFC 8899 PLPMTUD (auto-disabled in "rescue" profile)
 
 # Transport-agnostic loopback port forwards (Iran local listen -> Foreign loopback target).
 # Point ANY local proxy/service (Xray/V2Ray, 3x-ui, Marzban, sing-box, Hysteria, SSH, etc.)
@@ -79,7 +115,7 @@ forwards:
     protocol: "tcp"             # "tcp" (default) | "udp"
     listen: "127.0.0.1:18001"
     target: "127.0.0.1:28001"
-  # Optional UDP forward example (length-prefixed framing over KCP ARQ/FEC):
+  # Optional UDP forward example (routed via zero-HoL datagram bypass when transport.udp_mode: "datagram"):
   # - name: "backend-udp"
   #   protocol: "udp"
   #   listen: "127.0.0.1:18002"
@@ -87,4 +123,4 @@ forwards:
 
 status:
   enabled: true
-  listen: "127.0.0.1:19101"     # Loopback ONLY (127.0.0.1 or [::1]); never exposed publicly
+  listen: "127.0.0.1:19101"     # Loopback ONLY (/status, /healthz, Prometheus /metrics); never exposed publicly

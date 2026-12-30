@@ -5,19 +5,28 @@ package bpf
 import (
 	"testing"
 
-	"github.com/gopacket/gopacket/layers"
-	"github.com/gopacket/gopacket/pcap"
 	"paqet/internal/irconfig"
 )
 
-func compileVerifyBPF(t *testing.T, expr string) {
+func compileVerifyRxBPF(t *testing.T, opts FilterOptions) {
 	t.Helper()
-	insns, err := pcap.CompileBPFFilter(layers.LinkTypeEthernet, 65536, expr)
+	insns, err := CompileRxFilter(opts)
 	if err != nil {
-		t.Fatalf("libpcap failed to compile BPF %q: %v", expr, err)
+		t.Fatalf("CompileRxFilter failed for %+v: %v", opts, err)
 	}
 	if len(insns) == 0 {
-		t.Fatalf("libpcap compiled empty instruction set for %q", expr)
+		t.Fatalf("CompileRxFilter compiled empty instruction set for %+v", opts)
+	}
+}
+
+func compileVerifyCanaryBPF(t *testing.T, opts FilterOptions) {
+	t.Helper()
+	insns, err := CompileCanaryFilter(opts)
+	if err != nil {
+		t.Fatalf("CompileCanaryFilter failed for %+v: %v", opts, err)
+	}
+	if len(insns) == 0 {
+		t.Fatalf("CompileCanaryFilter compiled empty instruction set for %+v", opts)
 	}
 }
 
@@ -116,7 +125,7 @@ func TestBuildRxFilter(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("mismatch:\n got: %s\nwant: %s", got, tc.want)
 			}
-			compileVerifyBPF(t, got)
+			compileVerifyRxBPF(t, tc.opts)
 		})
 	}
 }
@@ -177,7 +186,7 @@ func TestBuildCanaryFilter(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("mismatch:\n got: %s\nwant: %s", got, tc.want)
 			}
-			compileVerifyBPF(t, got)
+			compileVerifyCanaryBPF(t, tc.opts)
 		})
 	}
 }
@@ -201,7 +210,7 @@ func TestFromConfigAndValidationErrors(t *testing.T) {
 	if expr != want {
 		t.Fatalf("expected %q, got %q", want, expr)
 	}
-	compileVerifyBPF(t, expr)
+	compileVerifyRxBPF(t, FromConfig(cfg))
 
 	badCases := []FilterOptions{
 		{Role: "server", TunnelPort: 2053, PeerIPv4: "198.51.100.10"},

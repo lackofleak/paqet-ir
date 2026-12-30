@@ -17,6 +17,7 @@ import (
 	"golang.org/x/term"
 
 	"paqet/internal/irconfig"
+	"paqet/internal/status"
 )
 
 const (
@@ -1407,7 +1408,220 @@ func (m tuiModel) renderInspector(w int) string {
 		lines = append(lines, m.theme.muted.Render("Link: "+strings.Join(parts, "  │  ")))
 	}
 
+	innerW := cardW - 4
+	if innerW < 40 {
+		innerW = 40
+	}
+	lines = append(lines, m.renderBattleTelemetryLines(snap, sel.Config, minRTT, innerW)...)
+
 	return m.theme.card.Width(cardW).Render(strings.Join(lines, "\n"))
+}
+
+// renderBattleTelemetryLines builds the 80-column-safe v3.0 Battle Telemetry section:
+//   - Compact badge strip: Engine, Guard, Desync, Cipher, MTU
+//   - Live link metrics: BtlBw, SRTT, Loss%, FEC%, Retx%, Overhead, UDP Bypass
+//   - Compact Multi-Path subflow table (rendered when len(snap.PathStats) > 0)
+func (m tuiModel) renderBattleTelemetryLines(snap *status.Snapshot, cfg *irconfig.Config, fallbackRTTMs int64, innerW int) []string {
+	if snap == nil {
+		return nil
+	}
+	if innerW < 40 {
+		innerW = 40
+	}
+
+	engine := strings.TrimSpace(snap.Engine)
+	if engine == "" && cfg != nil {
+		engine = cfg.Transport.EffectiveEngine()
+	}
+	engine = nonEmpty(engine, "-")
+
+	guard := nonEmpty(strings.TrimSpace(snap.FirewallBackend), "-")
+	desync := strings.TrimSpace(snap.ActiveDesyncStrategy)
+	if desync == "" && cfg != nil {
+		desync = cfg.Stealth.Desync.EffectiveStrategy()
+	}
+	desync = nonEmpty(desync, "-")
+
+	cipher := strings.TrimSpace(snap.Cipher)
+	if cipher == "" && cfg != nil {
+		cipher = cfg.Stealth.EffectiveCipher()
+	}
+	cipher = nonEmpty(cipher, "-")
+
+	mtuVal := snap.MTU
+	if mtuVal <= 0 && cfg != nil {
+		if snap.ActiveFamily == "ipv6" {
+			mtuVal = cfg.Network.MTUIPv6
+		} else if snap.ActiveFamily == "ipv4" {
+			mtuVal = cfg.Network.MTUIPv4
+		}
+	}
+	mtuStr := "-"
+	if mtuVal > 0 {
+		mtuStr = fmt.Sprintf("%d", mtuVal)
+	}
+
+	btlStr := "-"
+	if snap.BtlBwMbps > 0 {
+		btlStr = fmt.Sprintf("%.1fMbps", snap.BtlBwMbps)
+	}
+	srttStr := "-"
+	if snap.SRTTMs > 0 {
+		srttStr = fmt.Sprintf("%.1fms", snap.SRTTMs)
+	} else if fallbackRTTMs > 0 {
+		srttStr = fmt.Sprintf("%dms", fallbackRTTMs)
+	}
+	lossStr := fmt.Sprintf("%.1f%%", clampNonNeg(snap.LossRate)*100)
+	fecStr := fmt.Sprintf("%.1f%%", clampNonNeg(snap.FECRatio)*100)
+	retxStr := fmt.Sprintf("%.1f%%", clampNonNeg(snap.RetransmitRate)*100)
+	overheadStr := "-"
+	if snap.WireOverheadRatio > 0 {
+		overheadStr = fmt.Sprintf("%.2fx", snap.WireOverheadRatio)
+	}
+	udpStr := fmt.Sprintf("%d", snap.UDPBypassPackets)
+
+	var out []string
+	out = append(out, m.theme.divider.Render(strings.Repeat("─", innerW)))
+	out = append(out, m.theme.accent.Render("BATTLE TELEMETRY"))
+
+	badgeChips := []telemetryChip{
+		{plain: "Engine: " + engine, styled: m.theme.muted.Render("Engine: ") + m.theme.text.Render(engine)},
+		{plain: "Guard: " + guard, styled: m.theme.muted.Render("Guard: ") + m.styleGuardValue(guard)},
+		{plain: "Desync: " + desync, styled: m.theme.muted.Render("Desync: ") + m.theme.accent.Render(desync)},
+		{plain: "Cipher: " + cipher, styled: m.theme.muted.Render("Cipher: ") + m.theme.text.Render(cipher)},
+		{plain: "MTU: " + mtuStr, styled: m.theme.muted.Render("MTU: ") + m.theme.text.Render(mtuStr)},
+	}
+	out = append(out, m.wrapTelemetryChips(badgeChips, innerW)...)
+
+	metricChips := []telemetryChip{
+		{plain: "BtlBw: " + btlStr, styled: m.theme.muted.Render("BtlBw: ") + m.theme.text.Render(btlStr)},
+		{plain: "SRTT: " + srttStr, styled: m.theme.muted.Render("SRTT: ") + m.theme.text.Render(srttStr)},
+		{plain: "Loss: " + lossStr, styled: m.theme.muted.Render("Loss: ") + m.styleRateValue(snap.LossRate, lossStr)},
+		{plain: "FEC: " + fecStr, styled: m.theme.muted.Render("FEC: ") + m.theme.text.Render(fecStr)},
+		{plain: "Retx: " + retxStr, styled: m.theme.muted.Render("Retx: ") + m.styleRateValue(snap.RetransmitRate, retxStr)},
+		{plain: "Overhead: " + overheadStr, styled: m.theme.muted.Render("Overhead: ") + m.theme.text.Render(overheadStr)},
+		{plain: "UDP Bypass: " + udpStr, styled: m.theme.muted.Render("UDP Bypass: ") + m.theme.text.Render(udpStr)},
+	}
+	out = append(out, m.wrapTelemetryChips(metricChips, innerW)...)
+
+	if len(snap.PathStats) > 0 {
+		hdr := fmt.Sprintf("%-6s %-6s %8s %7s %10s  %-8s", "PATH", "FAMILY", "SRTT", "LOSS", "BTLBW", "STATE")
+		out = append(out, m.theme.colHeader.Render(truncateStr(hdr, innerW)))
+		for _, p := range snap.PathStats {
+			pSRTT := "-"
+			if p.SRTTMs > 0 {
+				pSRTT = fmt.Sprintf("%.1fms", p.SRTTMs)
+			}
+			pLoss := fmt.Sprintf("%.1f%%", clampNonNeg(p.LossRate)*100)
+			pBW := "-"
+			if p.BtlBwMbps > 0 {
+				pBW = fmt.Sprintf("%.1fMbps", p.BtlBwMbps)
+			}
+			statePlain := "OK"
+			stateStyled := m.theme.healthy.Render("OK")
+			if p.Degraded {
+				statePlain = "DEGRADED"
+				stateStyled = m.theme.warn.Render("DEGRADED")
+			}
+			prefix := fmt.Sprintf("#%-5d %-6s %8s %7s %10s  ",
+				p.PathID,
+				truncateStr(nonEmpty(p.Family, "-"), 6),
+				pSRTT,
+				pLoss,
+				pBW,
+			)
+			if len([]rune(prefix))+len([]rune(statePlain)) > innerW {
+				out = append(out, m.theme.rowNormal.Render(truncateStr(prefix+statePlain, innerW)))
+			} else {
+				out = append(out, m.theme.rowNormal.Render(prefix)+stateStyled)
+			}
+		}
+	}
+
+	return out
+}
+
+type telemetryChip struct {
+	plain  string
+	styled string
+}
+
+func (m tuiModel) wrapTelemetryChips(chips []telemetryChip, maxWidth int) []string {
+	const sepPlain = " | "
+	sepStyled := m.theme.divider.Render(sepPlain)
+
+	var lines []string
+	var curPlain strings.Builder
+	var curStyled strings.Builder
+	curWidth := 0
+
+	for _, ch := range chips {
+		chW := len([]rune(ch.plain))
+		if curWidth == 0 {
+			if chW > maxWidth {
+				lines = append(lines, m.theme.text.Render(truncateStr(ch.plain, maxWidth)))
+				continue
+			}
+			curPlain.WriteString(ch.plain)
+			curStyled.WriteString(ch.styled)
+			curWidth = chW
+			continue
+		}
+		if curWidth+len(sepPlain)+chW <= maxWidth {
+			curPlain.WriteString(sepPlain)
+			curPlain.WriteString(ch.plain)
+			curStyled.WriteString(sepStyled)
+			curStyled.WriteString(ch.styled)
+			curWidth += len(sepPlain) + chW
+		} else {
+			lines = append(lines, curStyled.String())
+			curPlain.Reset()
+			curStyled.Reset()
+			if chW > maxWidth {
+				lines = append(lines, m.theme.text.Render(truncateStr(ch.plain, maxWidth)))
+				curWidth = 0
+				continue
+			}
+			curPlain.WriteString(ch.plain)
+			curStyled.WriteString(ch.styled)
+			curWidth = chW
+		}
+	}
+	if curWidth > 0 {
+		lines = append(lines, curStyled.String())
+	}
+	return lines
+}
+
+func (m tuiModel) styleGuardValue(guard string) string {
+	switch guard {
+	case "ebpf_tcx":
+		return m.theme.healthy.Render(guard)
+	case "nftables":
+		return m.theme.text.Render(guard)
+	case "disabled":
+		return m.theme.warn.Render(guard)
+	default:
+		return m.theme.muted.Render(guard)
+	}
+}
+
+func (m tuiModel) styleRateValue(rate float64, formatted string) string {
+	switch {
+	case rate >= 0.10:
+		return m.theme.err.Render(formatted)
+	case rate >= 0.03:
+		return m.theme.warn.Render(formatted)
+	default:
+		return m.theme.text.Render(formatted)
+	}
+}
+
+func clampNonNeg(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	return v
 }
 
 func (m tuiModel) renderSessionsView(w int) string {
@@ -1435,7 +1649,7 @@ func (m tuiModel) renderSessionsView(w int) string {
 
 	snap := ds.Snapshot
 	activeStealth := nonEmpty(snap.ActiveStealthMode, ds.StealthMode)
-	b.WriteString(fmt.Sprintf("Active Stealth: %s  │  Active Family: %s  │  Failover: %s  │  Streams: %d  │  Rotations: %d  │  RST Leaks: %d\n\n",
+	b.WriteString(fmt.Sprintf("Active Stealth: %s  │  Active Family: %s  │  Failover: %s  │  Streams: %d  │  Rotations: %d  │  RST Leaks: %d\n",
 		m.theme.accent.Render(activeStealth),
 		m.theme.text.Render(nonEmpty(snap.ActiveFamily, "-")),
 		m.theme.text.Render(nonEmpty(snap.FailoverState, "-")),
@@ -1443,6 +1657,11 @@ func (m tuiModel) renderSessionsView(w int) string {
 		snap.TotalRotations,
 		snap.RSTLeaks,
 	))
+	for _, tl := range m.renderBattleTelemetryLines(snap, nil, 0, cardW-4) {
+		b.WriteString(tl)
+		b.WriteByte('\n')
+	}
+	b.WriteByte('\n')
 
 	if len(snap.Sessions) == 0 {
 		note := "No active sessions."

@@ -314,7 +314,7 @@ func TestResolveKCPParams(t *testing.T) {
 			{
 				profile: ProfileEco,
 				want: KCPParams{
-					NoDelay: 0, Interval: 35, Resend: 2, NC: 1,
+					NoDelay: 0, Interval: 40, Resend: 3, NC: 1,
 					SndWnd: 256, RcvWnd: 256, DataShards: 0, ParityShards: 0,
 					DSCP: 0, ACKNoDelay: false,
 					SmuxBuf: 2 * 1024 * 1024, StreamBuf: 512 * 1024,
@@ -323,8 +323,8 @@ func TestResolveKCPParams(t *testing.T) {
 			{
 				profile: ProfileBalanced,
 				want: KCPParams{
-					NoDelay: 1, Interval: 20, Resend: 2, NC: 1,
-					SndWnd: 1024, RcvWnd: 1024, DataShards: 0, ParityShards: 0,
+					NoDelay: 0, Interval: 20, Resend: 3, NC: 1,
+					SndWnd: 512, RcvWnd: 1024, DataShards: 0, ParityShards: 0,
 					DSCP: 0, ACKNoDelay: false,
 					SmuxBuf: 4 * 1024 * 1024, StreamBuf: 1 * 1024 * 1024,
 				},
@@ -333,7 +333,7 @@ func TestResolveKCPParams(t *testing.T) {
 				profile: ProfileGaming,
 				want: KCPParams{
 					NoDelay: 1, Interval: 10, Resend: 2, NC: 1,
-					SndWnd: 512, RcvWnd: 512, DataShards: 4, ParityShards: 1,
+					SndWnd: 384, RcvWnd: 512, DataShards: 4, ParityShards: 1,
 					DSCP: 0, ACKNoDelay: true,
 					SmuxBuf: 4 * 1024 * 1024, StreamBuf: 2 * 1024 * 1024,
 				},
@@ -341,8 +341,8 @@ func TestResolveKCPParams(t *testing.T) {
 			{
 				profile: ProfileThroughput,
 				want: KCPParams{
-					NoDelay: 1, Interval: 15, Resend: 2, NC: 1,
-					SndWnd: 2048, RcvWnd: 2048, DataShards: 0, ParityShards: 0,
+					NoDelay: 1, Interval: 20, Resend: 2, NC: 1,
+					SndWnd: 1536, RcvWnd: 2048, DataShards: 0, ParityShards: 0,
 					DSCP: 0, ACKNoDelay: true,
 					SmuxBuf: 8 * 1024 * 1024, StreamBuf: 2 * 1024 * 1024,
 				},

@@ -54,10 +54,9 @@ func EncodeEthernetSegment(buf gopacket.SerializeBuffer, srcMAC, dstMAC net.Hard
 		PSH:     seg.Flags.PSH,
 		ACK:     seg.Flags.ACK,
 		URG:     seg.Flags.URG,
-		// Explicitly enforce ECN=0 (no ECE/CWR/NS) matching Linux stealth profile.
-		ECE: false,
-		CWR: false,
-		NS:  false,
+		ECE:     seg.Flags.ECE,
+		CWR:     seg.Flags.CWR,
+		NS:      seg.Flags.NS,
 	}
 
 	// Populate TCP options in exact Linux kernel order.
@@ -157,7 +156,18 @@ func EncodeEthernetSegment(buf gopacket.SerializeBuffer, srcMAC, dstMAC net.Hard
 			return nil, fmt.Errorf("wire: serialize control layers: %w", err)
 		}
 	}
-	return buf.Bytes(), nil
+	out := buf.Bytes()
+	if seg.CorruptTCPChecksum {
+		tcpOff := ethHeaderLen + ipv4HeaderLen
+		if localIP.Is6() {
+			tcpOff = ethHeaderLen + ipv6HeaderLen
+		}
+		if len(out) >= tcpOff+18 {
+			out[tcpOff+16] ^= 0x55
+			out[tcpOff+17] ^= 0x55
+		}
+	}
+	return out, nil
 }
 
 // SegmentDecoder is a reusable gopacket DecodingLayerParser for inbound Ethernet+IP+TCP frames.

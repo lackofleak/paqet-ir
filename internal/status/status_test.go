@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -323,11 +324,12 @@ func TestServer_StatusSchemaAndNonNullSessions(t *testing.T) {
 
 	t.Run("populated_snapshot_exact_fields", func(t *testing.T) {
 		want := Snapshot{
-			Instance:      "kharej-01",
-			Role:          "kharej",
-			Profile:       "gaming",
-			ActiveFamily:  "ipv4",
-			FailoverState: "failover",
+			Instance:        "kharej-01",
+			Role:            "kharej",
+			Profile:         "gaming",
+			FirewallBackend: "ebpf_tcx",
+			ActiveFamily:    "ipv4",
+			FailoverState:   "failover",
 			LinkSnapshot: &LinkSnapshotView{
 				InterfaceName: "eth0",
 				LocalMAC:      "52:54:00:12:34:56",
@@ -402,6 +404,7 @@ func TestServer_StatusSchemaAndNonNullSessions(t *testing.T) {
 			"instance",
 			"role",
 			"profile",
+			"firewall_backend",
 			"active_family",
 			"failover_state",
 			"link_snapshot",
@@ -427,6 +430,7 @@ func TestServer_StatusSchemaAndNonNullSessions(t *testing.T) {
 		if got.Instance != want.Instance ||
 			got.Role != want.Role ||
 			got.Profile != want.Profile ||
+			got.FirewallBackend != want.FirewallBackend ||
 			got.ActiveFamily != want.ActiveFamily ||
 			got.FailoverState != want.FailoverState ||
 			got.IdleSleeping != want.IdleSleeping ||
@@ -444,7 +448,7 @@ func TestServer_StatusSchemaAndNonNullSessions(t *testing.T) {
 		if *got.LinkSnapshot.IPv4 != *want.LinkSnapshot.IPv4 || *got.LinkSnapshot.IPv6 != *want.LinkSnapshot.IPv6 {
 			t.Fatalf("link_snapshot mismatch: got %+v, want %+v", got.LinkSnapshot, want.LinkSnapshot)
 		}
-		if len(got.Sessions) != 1 || got.Sessions[0] != want.Sessions[0] {
+		if len(got.Sessions) != 1 || !reflect.DeepEqual(got.Sessions[0], want.Sessions[0]) {
 			t.Fatalf("sessions mismatch: got %+v, want %+v", got.Sessions, want.Sessions)
 		}
 	})
@@ -468,7 +472,7 @@ func TestServer_MethodNotAllowedAndShutdown(t *testing.T) {
 
 	client := newTestHTTPClient(t)
 	baseURL := "http://" + srv.Addr()
-	for _, endpoint := range []string{"/status", "/healthz"} {
+	for _, endpoint := range []string{"/status", "/healthz", "/metrics"} {
 		resp, err := client.Post(baseURL+endpoint, "application/json", strings.NewReader("{}"))
 		if err != nil {
 			t.Fatalf("POST %s failed: %v", endpoint, err)
@@ -531,5 +535,176 @@ func TestServer_StartReverifiesLoopback(t *testing.T) {
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 		t.Fatal("Start with tampered non-loopback listenAddr succeeded, want error")
+	}
+}
+
+func TestServer_PrometheusMetricsEndpoint(t *testing.T) {
+	snap := Snapshot{
+		Instance:             "eu01",
+		Role:                 "iran",
+		Engine:               "v2",
+		FirewallBackend:      `ebpf_tcx"quoted\path` + "\nline2",
+		ActiveDesyncStrategy: "split_disorder",
+		Cipher:               "aes128gcm",
+		MTU:                  1320,
+		ActiveStreams:        12,
+		TxWireBytes:          1120000,
+		TxPayloadBytes:       1000000,
+		WireOverheadRatio:    1.12,
+		BtlBwMbps:            94.5,
+		SRTTMs:               41.25,
+		LossRate:             0.015,
+		FECRatio:             0.1,
+		RetransmitRate:       0.008,
+		UDPBypassPackets:     420,
+		RSTLeaks:             0,
+		RSTCanaryOK:          true,
+		PathStats: []PathStatus{
+			{
+				SessionID: "sess-1",
+				PathID:    0,
+				Family:    "ipv6",
+				SRTTMs:    38.5,
+				LossRate:  0.005,
+				BtlBwMbps: 62.5,
+				Degraded:  false,
+			},
+			{
+				SessionID: "sess-1",
+				PathID:    1,
+				Family:    "ipv4",
+				SRTTMs:    54.2,
+				LossRate:  0.04,
+				BtlBwMbps: 32.0,
+				Degraded:  true,
+			},
+		},
+	}
+
+	srv, err := NewServer("127.0.0.1:0", SnapshotFunc(func() Snapshot { return snap }))
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	client := newTestHTTPClient(t)
+	resp, err := client.Get("http://" + srv.Addr() + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	wantCT := "text/plain; version=0.0.4; charset=utf-8"
+	if ct := resp.Header.Get("Content-Type"); ct != wantCT {
+		t.Fatalf("Content-Type = %q, want %q", ct, wantCT)
+	}
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read /metrics body: %v", err)
+	}
+	body := string(raw)
+
+	wantLines := []string{
+		"# TYPE paqet_ir_active_conns gauge",
+		"paqet_ir_active_conns 12",
+		"# TYPE paqet_ir_tx_wire_bytes_total counter",
+		"paqet_ir_tx_wire_bytes_total 1120000",
+		"# TYPE paqet_ir_tx_payload_bytes_total counter",
+		"paqet_ir_tx_payload_bytes_total 1000000",
+		"paqet_ir_wire_overhead_ratio 1.12",
+		"paqet_ir_btl_bw_mbps 94.5",
+		"paqet_ir_srtt_ms 41.25",
+		"paqet_ir_loss_rate 0.015",
+		"paqet_ir_fec_ratio 0.1",
+		"paqet_ir_retransmit_rate 0.008",
+		"paqet_ir_udp_bypass_packets_total 420",
+		"paqet_ir_rst_leaks_total 0",
+		`paqet_ir_build_info{engine="v2",firewall_backend="ebpf_tcx\"quoted\\path\nline2",desync_strategy="split_disorder",cipher="aes128gcm"} 1`,
+		`paqet_ir_path_srtt_ms{session_id="sess-1",path_id="0",family="ipv6"} 38.5`,
+		`paqet_ir_path_srtt_ms{session_id="sess-1",path_id="1",family="ipv4"} 54.2`,
+		`paqet_ir_path_loss_rate{session_id="sess-1",path_id="0",family="ipv6"} 0.005`,
+		`paqet_ir_path_loss_rate{session_id="sess-1",path_id="1",family="ipv4"} 0.04`,
+		`paqet_ir_path_btl_bw_mbps{session_id="sess-1",path_id="0",family="ipv6"} 62.5`,
+		`paqet_ir_path_btl_bw_mbps{session_id="sess-1",path_id="1",family="ipv4"} 32`,
+		`paqet_ir_path_degraded{session_id="sess-1",path_id="0",family="ipv6"} 0`,
+		`paqet_ir_path_degraded{session_id="sess-1",path_id="1",family="ipv4"} 1`,
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics missing expected line %q\nfull body:\n%s", want, body)
+		}
+	}
+}
+
+func TestServer_PrometheusMetrics_MultiSessionNoDuplicateSeries(t *testing.T) {
+	snap := Snapshot{
+		Instance:    "eu01",
+		Role:        "iran",
+		Engine:      "v2",
+		RSTCanaryOK: true,
+		PathStats: []PathStatus{
+			{
+				SessionID: "sess-1",
+				PathID:    0,
+				Family:    "ipv6",
+				SRTTMs:    41.2,
+				LossRate:  0.01,
+				BtlBwMbps: 85.0,
+				Degraded:  false,
+			},
+			{
+				SessionID: "sess-2",
+				PathID:    0,
+				Family:    "ipv6",
+				SRTTMs:    43.8,
+				LossRate:  0.02,
+				BtlBwMbps: 92.0,
+				Degraded:  false,
+			},
+		},
+	}
+
+	body := formatPrometheusMetrics(snap)
+	seen := make(map[string]int)
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			t.Fatalf("malformed Prometheus metric line: %q", line)
+		}
+		series := fields[0]
+		seen[series]++
+		if seen[series] > 1 {
+			t.Fatalf("duplicate Prometheus series detected: %q\nfull body:\n%s", series, body)
+		}
+	}
+
+	for _, want := range []string{
+		`paqet_ir_path_srtt_ms{session_id="sess-1",path_id="0",family="ipv6"} 41.2`,
+		`paqet_ir_path_srtt_ms{session_id="sess-2",path_id="0",family="ipv6"} 43.8`,
+		`paqet_ir_path_loss_rate{session_id="sess-1",path_id="0",family="ipv6"} 0.01`,
+		`paqet_ir_path_loss_rate{session_id="sess-2",path_id="0",family="ipv6"} 0.02`,
+		`paqet_ir_path_btl_bw_mbps{session_id="sess-1",path_id="0",family="ipv6"} 85`,
+		`paqet_ir_path_btl_bw_mbps{session_id="sess-2",path_id="0",family="ipv6"} 92`,
+		`paqet_ir_path_degraded{session_id="sess-1",path_id="0",family="ipv6"} 0`,
+		`paqet_ir_path_degraded{session_id="sess-2",path_id="0",family="ipv6"} 0`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics missing expected multi-session line %q\nfull body:\n%s", want, body)
+		}
 	}
 }

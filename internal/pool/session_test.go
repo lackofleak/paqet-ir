@@ -587,3 +587,94 @@ func TestPoolManager_KeepaliveAndProbeSkipRecentlyActiveSession(t *testing.T) {
 		t.Fatalf("srvSess.Close returned unexpected error: %v", err)
 	}
 }
+
+func TestPoolManager_ActiveMTUAndMultiSessionPathIDs(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC))
+	psk := make([]byte, 32)
+	_, _ = rand.Read(psk)
+	iranCfg, _ := newTestPairConfigs(t, "mtu-stats.example.test", psk)
+	iranCfg.Network.Mode = irconfig.ModeIPv4
+	iranCfg.Network.MTUIPv4 = 1200
+	iranCfg.Transport.Engine = irconfig.EngineV2
+	iranCfg.ApplyDefaults()
+
+	mgr, err := NewPoolManager(iranCfg, PoolManagerOptions{
+		Dialer: SessionDialerFunc(func(_ context.Context, _ DialRequest) (*StealthSession, error) {
+			return nil, errors.New("unexpected dial")
+		}),
+		Clock: clk,
+	})
+	if err != nil {
+		t.Fatalf("NewPoolManager: %v", err)
+	}
+
+	// 1. Idle / 0 sessions -> ActiveMTU must fall back to configured base MTU (1200).
+	if got := mgr.Stats().ActiveMTU; got != 1200 {
+		t.Fatalf("idle PoolStats.ActiveMTU = %d, want configured base 1200", got)
+	}
+
+	// 2. Attach 2 active v2 irproto sessions and simulate PLPMTUD stepping up MTU to 1396.
+	makeSess := func(id string) (*StealthSession, func()) {
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket: %v", err)
+		}
+		peer, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			_ = pc.Close()
+			t.Fatalf("ListenPacket peer: %v", err)
+		}
+		remAP := netip.MustParseAddrPort(peer.LocalAddr().String())
+		s, err := NewClientSession(pc, ClientSessionOptions{
+			ID:         id,
+			Family:     FamilyIPv4,
+			RemoteAddr: remAP,
+			Config:     iranCfg,
+			Clock:      clk,
+		})
+		if err != nil {
+			_ = pc.Close()
+			_ = peer.Close()
+			t.Fatalf("NewClientSession(%s): %v", id, err)
+		}
+		return s, func() {
+			_ = s.Close()
+			_ = peer.Close()
+		}
+	}
+
+	s1, clean1 := makeSess("sess-1")
+	defer clean1()
+	s2, clean2 := makeSess("sess-2")
+	defer clean2()
+
+	s1.SetKCPMTU(1396)
+	s2.SetKCPMTU(1360)
+
+	mgr.mu.Lock()
+	mgr.sessions = []*managedSession{
+		{sess: s1, expiresAt: clk.Now().Add(time.Hour)},
+		{sess: s2, expiresAt: clk.Now().Add(time.Hour)},
+	}
+	mgr.mu.Unlock()
+
+	ps := mgr.Stats()
+	if ps.ActiveMTU != 1396 {
+		t.Fatalf("active PoolStats.ActiveMTU = %d, want live PLPMTUD 1396", ps.ActiveMTU)
+	}
+
+	// 3. Verify PathStats carries distinct SessionIDs for both sessions sharing PathID=0.
+	if len(ps.PathStats) != 2 {
+		t.Fatalf("expected 2 PathStats entries across 2 sessions, got %d (%+v)", len(ps.PathStats), ps.PathStats)
+	}
+	seenSess := map[string]bool{}
+	for _, p := range ps.PathStats {
+		if p.SessionID == "" {
+			t.Fatalf("PathStats missing SessionID: %+v", p)
+		}
+		seenSess[p.SessionID] = true
+	}
+	if !seenSess["sess-1"] || !seenSess["sess-2"] {
+		t.Fatalf("expected SessionIDs sess-1 and sess-2 in PathStats, got %+v", ps.PathStats)
+	}
+}

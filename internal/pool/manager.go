@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"paqet/internal/bpf"
+	"paqet/internal/bridge"
 	"paqet/internal/irconfig"
 	"paqet/internal/netdisc"
 	"paqet/internal/stealth/tls13"
@@ -41,17 +42,24 @@ var (
 
 // DialRequest describes the exact local/remote endpoints for dialing a new stealth session.
 type DialRequest struct {
-	SessionID   string
-	Family      string     // "ipv6" or "ipv4"
-	StealthMode string     // "tls13_real", "stateless_psk", or "auto"
-	LocalIP     netip.Addr // Optional explicit local IP (e.g. rotated IPv6 /64)
-	LocalPort   uint16     // 0 => random ephemeral port
-	RemoteAddr  netip.AddrPort
+	SessionID      string
+	Family         string     // "ipv6" or "ipv4"
+	StealthMode    string     // "tls13_real", "stateless_psk", or "auto"
+	DesyncStrategy string     // "none", "auto", "split_disorder", "ttl_poison", or "custom_flags"
+	LocalIP        netip.Addr // Optional explicit local IP (e.g. rotated IPv6 /64)
+	LocalPort      uint16     // 0 => random ephemeral port
+	RemoteAddr     netip.AddrPort
 }
 
-// SessionDialer dials and returns a ready KCP+smux StealthSession.
+// SessionDialer dials and returns a ready StealthSession.
 type SessionDialer interface {
 	DialSession(ctx context.Context, req DialRequest) (*StealthSession, error)
+}
+
+// SubflowDialer is optionally implemented by a SessionDialer (such as PcapSessionDialer)
+// to dial secondary StealthPacketConn subflows for Active-Active Multi-Path attachment.
+type SubflowDialer interface {
+	DialSubflow(ctx context.Context, req DialRequest) (net.PacketConn, error)
 }
 
 // SessionDialerFunc adapts a function to the SessionDialer interface.
@@ -63,12 +71,27 @@ func (f SessionDialerFunc) DialSession(ctx context.Context, req DialRequest) (*S
 
 // PoolStats is a point-in-time snapshot of PoolManager state for status reporting.
 type PoolStats struct {
-	ActiveFamily      string
-	ActiveStealthMode string
-	FailoverState     string
+	Engine               string
+	ActiveFamily         string
+	ActiveStealthMode    string
+	ActiveDesyncStrategy string
+	ActiveMTU            int
+	FailoverState        string
 	IdleSleeping      bool
 	TotalRotations    uint64
 	ActiveStreams     int64
+	TxWireBytes       uint64
+	TxPayloadBytes    uint64
+	WireOverheadRatio float64
+	PacedPackets      uint64
+	UDPBypassPackets  uint64
+	BtlBwMbps         float64
+	SRTTMs            float64
+	LossRate          float64
+	FECRatio          float64
+	RetransmitRate    float64
+	ActivePaths       int
+	PathStats         []PathStats
 	Sessions          []SessionStats
 }
 
@@ -129,14 +152,20 @@ type PoolManager struct {
 	nextDialAt      time.Time
 	started         bool
 
-	sessSeq           atomic.Uint64
-	rrCounter         atomic.Uint64
-	totalRotations    atomic.Uint64
-	activeStreams     atomic.Int64
-	stickyStateless   atomic.Bool
-	lastTLS13RetryNs  atomic.Int64
-	activeStealthMode atomic.Value // string: "tls13_real" or "stateless_psk"
-	closed            atomic.Bool
+	sessSeq                atomic.Uint64
+	rrCounter              atomic.Uint64
+	totalRotations         atomic.Uint64
+	activeStreams          atomic.Int64
+	closedTxWireBytes      atomic.Uint64
+	closedTxPayloadBytes   atomic.Uint64
+	closedPacedPackets     atomic.Uint64
+	closedUDPBypassPackets atomic.Uint64
+	stickyStateless      atomic.Bool
+	cachedDesyncActive   atomic.Bool
+	lastTLS13RetryNs     atomic.Int64
+	activeStealthMode    atomic.Value // string: "tls13_real" or "stateless_psk"
+	activeDesyncStrategy atomic.Value // string: "none", "split_disorder", "ttl_poison", or "custom_flags"
+	closed               atomic.Bool
 	closeOnce         sync.Once
 
 	maintWakeCh chan struct{}
@@ -213,6 +242,11 @@ func NewPoolManager(cfg *irconfig.Config, opts PoolManagerOptions) (*PoolManager
 	} else {
 		m.activeStealthMode.Store(irconfig.StealthModeTLS13Real)
 	}
+	initDesync := cfg.Stealth.Desync.EffectiveStrategy()
+	if initDesync == irconfig.DesyncStrategyAuto || initDesync == "" {
+		initDesync = irconfig.DesyncStrategyNone
+	}
+	m.activeDesyncStrategy.Store(initDesync)
 
 	if s := strings.TrimSpace(cfg.Network.PeerIPv4); s != "" {
 		if ip, err := netip.ParseAddr(s); err == nil && ip.Is4() {
@@ -250,7 +284,8 @@ func NewPoolManager(cfg *irconfig.Config, opts PoolManagerOptions) (*PoolManager
 		prober = ProberFunc(m.defaultProbe)
 	}
 	probeTO := pingTO
-	if cfg.Stealth.Mode == irconfig.StealthModeAuto && probeTO < defaultAutoProbeTimeout {
+	if (cfg.Stealth.Mode == irconfig.StealthModeAuto || cfg.Stealth.Desync.EffectiveStrategy() == irconfig.DesyncStrategyAuto) &&
+		probeTO < defaultAutoProbeTimeout {
 		probeTO = defaultAutoProbeTimeout
 	}
 	m.failover = NewFailoverController(FailoverOptions{
@@ -333,6 +368,7 @@ func (m *PoolManager) Close() error {
 			cancel()
 		}
 		for _, s := range all {
+			m.recordClosedSessionStats(s)
 			if err := s.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
@@ -403,25 +439,180 @@ func (m *PoolManager) OpenStream(ctx context.Context, proto, target string) (net
 	return nil, errors.New("pool: failed to open stream after retry")
 }
 
+// OpenDatagramFlow lazily wakes the pool if idle-sleeping, selects a healthy
+// session, and registers an unreliable UDP datagram bypass flow for target.
+// Returns bridge.ErrDatagramUnsupported when udp_mode is "stream" or unsupported.
+func (m *PoolManager) OpenDatagramFlow(ctx context.Context, target string) (bridge.DatagramConn, error) {
+	if m.closed.Load() {
+		return nil, ErrPoolClosed
+	}
+	if m.cfg.Transport.EffectiveUDPMode() == irconfig.UDPModeStream {
+		return nil, bridge.ErrDatagramUnsupported
+	}
+
+	m.idle.Wake()
+
+	for attempt := 0; attempt < 2; attempt++ {
+		sess := m.pickSession()
+		if sess == nil {
+			var err error
+			sess, err = m.ensureOneSession(ctx)
+			if err != nil {
+				if m.activeStreams.Load() == 0 && m.sessionCount() == 0 {
+					m.idle.SleepIfEmpty()
+				}
+				return nil, err
+			}
+		}
+
+		if m.sessionCount() < m.targetSessions() {
+			m.signalMaint()
+		}
+
+		openCtx := ctx
+		var cancel context.CancelFunc
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline && m.streamOpenTimeout > 0 {
+			openCtx, cancel = context.WithTimeout(ctx, m.streamOpenTimeout)
+		}
+		dconn, err := sess.OpenDatagramFlow(openCtx, target)
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return dconn, nil
+		}
+		if errors.Is(err, bridge.ErrDatagramUnsupported) {
+			return nil, bridge.ErrDatagramUnsupported
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !errors.Is(err, ErrSessionDrain) {
+			m.handleBrokenSession(sess)
+		}
+	}
+
+	if m.activeStreams.Load() == 0 && m.sessionCount() == 0 {
+		m.idle.SleepIfEmpty()
+	}
+	return nil, errors.New("pool: failed to open datagram flow after retry")
+}
+
+func (m *PoolManager) recordClosedSessionStats(s *StealthSession) {
+	if s == nil {
+		return
+	}
+	ws := s.WireStats()
+	m.closedTxWireBytes.Add(ws.TxWireBytes)
+	m.closedTxPayloadBytes.Add(s.BytesTx())
+	m.closedPacedPackets.Add(ws.PacedPackets)
+	m.closedUDPBypassPackets.Add(ws.UDPBypassPackets)
+}
+
 // Stats returns a point-in-time PoolStats snapshot for status reporting.
 func (m *PoolManager) Stats() PoolStats {
+	txWire := m.closedTxWireBytes.Load()
+	txPayload := m.closedTxPayloadBytes.Load()
+	paced := m.closedPacedPackets.Load()
+	udpBypass := m.closedUDPBypassPackets.Load()
+
+	var (
+		btlBwSum      float64
+		srttSum       float64
+		srttCount     int
+		lossSum       float64
+		fecSum        float64
+		retransSum    float64
+		telemetryCnt  int
+		activePaths   int
+		activeMTU     int
+		allPathStats  []PathStats
+	)
+
 	m.mu.Lock()
 	sessStats := make([]SessionStats, 0, len(m.sessions)+len(m.draining))
 	for _, ms := range m.sessions {
-		sessStats = append(sessStats, ms.sess.Stats())
+		st := ms.sess.Stats()
+		sessStats = append(sessStats, st)
+		ws := ms.sess.WireStats()
+		txWire += ws.TxWireBytes
+		txPayload += st.BytesTx
+		paced += ws.PacedPackets
+		udpBypass += ws.UDPBypassPackets
+		btlBwSum += st.BtlBwMbps
+		if st.SRTTMs > 0 {
+			srttSum += st.SRTTMs
+			srttCount++
+		}
+		lossSum += st.LossRate
+		fecSum += st.FECRatio
+		retransSum += st.RetransmitRate
+		telemetryCnt++
+		activePaths += st.ActivePaths
+		if st.ActiveMTU > activeMTU {
+			activeMTU = st.ActiveMTU
+		}
+		if len(st.PathStats) > 0 {
+			for _, ps := range st.PathStats {
+				if ps.SessionID == "" {
+					ps.SessionID = st.ID
+				}
+				allPathStats = append(allPathStats, ps)
+			}
+		}
 	}
 	for _, ms := range m.draining {
-		sessStats = append(sessStats, ms.sess.Stats())
+		st := ms.sess.Stats()
+		sessStats = append(sessStats, st)
+		ws := ms.sess.WireStats()
+		txWire += ws.TxWireBytes
+		txPayload += st.BytesTx
+		paced += ws.PacedPackets
+		udpBypass += ws.UDPBypassPackets
 	}
 	m.mu.Unlock()
 
+	var ratio float64
+	if txPayload > 0 {
+		ratio = float64(txWire) / float64(txPayload)
+	}
+	var avgSRTT, avgLoss, avgFEC, avgRetrans float64
+	if srttCount > 0 {
+		avgSRTT = srttSum / float64(srttCount)
+	}
+	if telemetryCnt > 0 {
+		avgLoss = lossSum / float64(telemetryCnt)
+		avgFEC = fecSum / float64(telemetryCnt)
+		avgRetrans = retransSum / float64(telemetryCnt)
+	}
+
+	activeFamily := m.failover.ActiveFamily()
+	if activeMTU == 0 {
+		activeMTU = configuredBaseMTU(m.cfg, activeFamily)
+	}
+
 	return PoolStats{
-		ActiveFamily:      m.failover.ActiveFamily(),
-		ActiveStealthMode: m.ActiveStealthMode(),
-		FailoverState:     m.failover.State(),
+		Engine:               m.cfg.Transport.EffectiveEngine(),
+		ActiveFamily:         activeFamily,
+		ActiveStealthMode:    m.ActiveStealthMode(),
+		ActiveDesyncStrategy: m.ActiveDesyncStrategy(),
+		ActiveMTU:            activeMTU,
+		FailoverState:        m.failover.State(),
 		IdleSleeping:      m.idle.IsSleeping(),
 		TotalRotations:    m.totalRotations.Load(),
 		ActiveStreams:     m.activeStreams.Load(),
+		TxWireBytes:       txWire,
+		TxPayloadBytes:    txPayload,
+		WireOverheadRatio: ratio,
+		PacedPackets:      paced,
+		UDPBypassPackets:  udpBypass,
+		BtlBwMbps:         btlBwSum,
+		SRTTMs:            avgSRTT,
+		LossRate:          avgLoss,
+		FECRatio:          avgFEC,
+		RetransmitRate:    avgRetrans,
+		ActivePaths:       activePaths,
+		PathStats:         allPathStats,
 		Sessions:          sessStats,
 	}
 }
@@ -437,6 +628,19 @@ func (m *PoolManager) ActiveStealthMode() string {
 	return irconfig.StealthModeTLS13Real
 }
 
+// ActiveDesyncStrategy returns the active raw-packet desync strategy
+// ("none", "split_disorder", "ttl_poison", or "custom_flags").
+func (m *PoolManager) ActiveDesyncStrategy() string {
+	if v, ok := m.activeDesyncStrategy.Load().(string); ok && v != "" {
+		return v
+	}
+	s := m.cfg.Stealth.Desync.EffectiveStrategy()
+	if s == "" || s == irconfig.DesyncStrategyAuto {
+		return irconfig.DesyncStrategyNone
+	}
+	return s
+}
+
 func (m *PoolManager) recordActiveStealthMode(mode string) {
 	if mode == irconfig.StealthModeStatelessPSK {
 		if !m.stickyStateless.Swap(true) {
@@ -446,12 +650,40 @@ func (m *PoolManager) recordActiveStealthMode(mode string) {
 		return
 	}
 	m.stickyStateless.Store(false)
-	m.lastTLS13RetryNs.Store(0)
+	if !m.cachedDesyncActive.Load() {
+		m.lastTLS13RetryNs.Store(0)
+	}
 	m.activeStealthMode.Store(irconfig.StealthModeTLS13Real)
 }
 
+func (m *PoolManager) recordActiveStealthAndDesync(mode, desyncStrategy string) {
+	if desyncStrategy == "" {
+		desyncStrategy = irconfig.DesyncStrategyNone
+	}
+	m.activeDesyncStrategy.Store(desyncStrategy)
+	if m.cfg.Stealth.Desync.EffectiveStrategy() == irconfig.DesyncStrategyAuto {
+		if mode != irconfig.StealthModeTLS13Real || desyncStrategy != irconfig.DesyncStrategyNone {
+			if !m.cachedDesyncActive.Swap(true) {
+				m.lastTLS13RetryNs.Store(m.clock.Now().UnixNano())
+			}
+		} else {
+			m.cachedDesyncActive.Store(false)
+			m.lastTLS13RetryNs.Store(0)
+		}
+	}
+	m.recordActiveStealthMode(mode)
+}
+
+func (m *PoolManager) invalidateCachedAutoPuncher() {
+	m.cachedDesyncActive.Store(false)
+	m.stickyStateless.Store(false)
+	m.lastTLS13RetryNs.Store(0)
+}
+
 func (m *PoolManager) allowTLS13RecoveryRetry() bool {
-	if m.cfg.Stealth.Mode != irconfig.StealthModeAuto || !m.stickyStateless.Load() {
+	canRetryStealth := m.cfg.Stealth.Mode == irconfig.StealthModeAuto && m.stickyStateless.Load()
+	canRetryDesync := m.cfg.Stealth.Desync.EffectiveStrategy() == irconfig.DesyncStrategyAuto && m.cachedDesyncActive.Load()
+	if !canRetryStealth && !canRetryDesync {
 		return false
 	}
 	nowNs := m.clock.Now().UnixNano()
@@ -605,13 +837,44 @@ func (m *PoolManager) dialManagedSessionWithProbe(ctx context.Context, family st
 		defer stop()
 	}
 
+	usedCachedDesync := m.cfg.Stealth.Desync.EffectiveStrategy() == irconfig.DesyncStrategyAuto &&
+		!retryTLS13 && req.DesyncStrategy != irconfig.DesyncStrategyAuto
+
 	sess, err := m.dialer.DialSession(dialCtx, req)
+	if err != nil && usedCachedDesync && ctx.Err() == nil && dialCtx.Err() == nil {
+		// Cached Auto-Puncher winner stopped working (e.g. censor escalated):
+		// invalidate cache and immediately re-run full Auto-Puncher cascade.
+		m.invalidateCachedAutoPuncher()
+		cascadeReq := req
+		cascadeReq.StealthMode = m.cfg.Stealth.Mode
+		if cascadeReq.StealthMode == "" {
+			cascadeReq.StealthMode = irconfig.StealthModeTLS13Real
+		}
+		cascadeReq.DesyncStrategy = irconfig.DesyncStrategyAuto
+		sess, err = m.dialer.DialSession(dialCtx, cascadeReq)
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	m.recordActiveStealthMode(sess.StealthMode())
+	m.recordActiveStealthAndDesync(sess.StealthMode(), sess.DesyncStrategy())
 	sess.SetCallbacks(m.onSessionStreamDelta, m.onSessionDrained)
+
+	// Attach configured Active-Active Multi-Path secondary subflows (dual-stack bond & IPv6 /64 stripes).
+	if m.cfg.Network.Multipath.Enabled &&
+		m.cfg.Network.Multipath.EffectiveMode() != irconfig.MultipathModeOff &&
+		m.cfg.Transport.EffectiveEngine() == irconfig.EngineV2 {
+		if sd, ok := m.dialer.(SubflowDialer); ok {
+			subPrimaryReq := req
+			if sess.StealthMode() != "" {
+				subPrimaryReq.StealthMode = sess.StealthMode()
+			}
+			if sess.DesyncStrategy() != "" {
+				subPrimaryReq.DesyncStrategy = sess.DesyncStrategy()
+			}
+			m.attachConfiguredSubflows(dialCtx, sess, sd, subPrimaryReq)
+		}
+	}
 
 	now := m.clock.Now()
 	lifetime := m.randDur(m.cfg.Pool.RotateMinDuration.Duration, m.cfg.Pool.RotateMaxDuration.Duration)
@@ -634,6 +897,87 @@ func (m *PoolManager) dialManagedSessionWithProbe(ctx context.Context, family st
 		expiresAt: now.Add(lifetime),
 		maxBytes:  maxBytes,
 	}, nil
+}
+
+func (m *PoolManager) attachConfiguredSubflows(ctx context.Context, sess *StealthSession, sd SubflowDialer, primaryReq DialRequest) {
+	usedIPv6 := make(map[netip.Addr]struct{})
+	if primaryReq.LocalIP.IsValid() && primaryReq.LocalIP.Is6() {
+		usedIPv6[primaryReq.LocalIP] = struct{}{}
+	}
+	nextDistinctIPv6 := func() netip.Addr {
+		if !m.hasIPv6Rot {
+			return netip.Addr{}
+		}
+		for i := 0; i < 16; i++ {
+			ip, err := RandomIPv6InCIDR(m.ipv6RotPrefix)
+			if err != nil {
+				return netip.Addr{}
+			}
+			if _, exists := usedIPv6[ip]; !exists {
+				usedIPv6[ip] = struct{}{}
+				return ip
+			}
+		}
+		return netip.Addr{}
+	}
+
+	var specs []DialRequest
+	ipv6Count := 0
+	if primaryReq.Family == FamilyIPv6 {
+		ipv6Count = 1
+	}
+
+	// 1. Dual-stack bonding: attach the complementary address family simultaneously.
+	if m.cfg.Network.Multipath.BondDualStack {
+		if primaryReq.Family == FamilyIPv6 && m.peerIPv4.IsValid() {
+			specs = append(specs, DialRequest{
+				SessionID:      primaryReq.SessionID + "-p-v4",
+				Family:         FamilyIPv4,
+				StealthMode:    primaryReq.StealthMode,
+				DesyncStrategy: primaryReq.DesyncStrategy,
+				RemoteAddr:     m.peerIPv4,
+			})
+		} else if primaryReq.Family == FamilyIPv4 && m.peerIPv6.IsValid() {
+			specs = append(specs, DialRequest{
+				SessionID:      primaryReq.SessionID + "-p-v6",
+				Family:         FamilyIPv6,
+				StealthMode:    primaryReq.StealthMode,
+				DesyncStrategy: primaryReq.DesyncStrategy,
+				LocalIP:        nextDistinctIPv6(),
+				RemoteAddr:     m.peerIPv6,
+			})
+			ipv6Count++
+		}
+	}
+
+	// 2. Multi-IPv6 /64 striping: allocate distinct rotated source IPs up to ipv6_stripes.
+	wantV6Stripes := m.cfg.Network.Multipath.EffectiveIPv6Stripes()
+	if wantV6Stripes > 1 && m.peerIPv6.IsValid() {
+		for ipv6Count < wantV6Stripes {
+			specs = append(specs, DialRequest{
+				SessionID:      fmt.Sprintf("%s-v6-%d", primaryReq.SessionID, ipv6Count),
+				Family:         FamilyIPv6,
+				StealthMode:    primaryReq.StealthMode,
+				DesyncStrategy: primaryReq.DesyncStrategy,
+				LocalIP:        nextDistinctIPv6(),
+				RemoteAddr:     m.peerIPv6,
+			})
+			ipv6Count++
+		}
+	}
+
+	for _, subReq := range specs {
+		if ctx.Err() != nil || sess.IsClosed() {
+			return
+		}
+		subPC, err := sd.DialSubflow(ctx, subReq)
+		if err != nil {
+			continue
+		}
+		if _, err := sess.AttachSubflow(ctx, subPC, subReq.RemoteAddr, subReq.Family); err != nil {
+			_ = subPC.Close()
+		}
+	}
 }
 
 func (m *PoolManager) buildDialRequest(family string) (DialRequest, error) {
@@ -670,7 +1014,14 @@ func (m *PoolManager) buildDialRequestWithProbe(family string, retryTLS13 bool) 
 	if stealthMode == "" {
 		stealthMode = irconfig.StealthModeTLS13Real
 	}
-	if stealthMode == irconfig.StealthModeAuto && !retryTLS13 && m.stickyStateless.Load() {
+	desyncStrategy := m.cfg.Stealth.Desync.EffectiveStrategy()
+	if desyncStrategy == irconfig.DesyncStrategyAuto {
+		if !retryTLS13 && m.cachedDesyncActive.Load() {
+			// Reuse cached Auto-Puncher winner directly until proactive rotation cooldown re-probes.
+			stealthMode = m.ActiveStealthMode()
+			desyncStrategy = m.ActiveDesyncStrategy()
+		}
+	} else if stealthMode == irconfig.StealthModeAuto && !retryTLS13 && m.stickyStateless.Load() {
 		// Once switched to stateless_psk during active SYN/ClientHello censorship,
 		// emit 0 SYN packets for normal pool-fill/replacement dials until proactive rotation retries tls13_real.
 		stealthMode = irconfig.StealthModeStatelessPSK
@@ -678,12 +1029,13 @@ func (m *PoolManager) buildDialRequestWithProbe(family string, retryTLS13 bool) 
 
 	id := fmt.Sprintf("sess-%d", m.sessSeq.Add(1))
 	return DialRequest{
-		SessionID:   id,
-		Family:      family,
-		StealthMode: stealthMode,
-		LocalIP:     localIP,
-		LocalPort:   0, // Always request fresh ephemeral port
-		RemoteAddr:  remote,
+		SessionID:      id,
+		Family:         family,
+		StealthMode:    stealthMode,
+		DesyncStrategy: desyncStrategy,
+		LocalIP:        localIP,
+		LocalPort:      0, // Always request fresh ephemeral port
+		RemoteAddr:     remote,
 	}, nil
 }
 
@@ -713,6 +1065,7 @@ func (m *PoolManager) onSessionDrained(sess *StealthSession) {
 	m.mu.Unlock()
 
 	if shouldClose {
+		m.recordClosedSessionStats(sess)
 		// Close asynchronously so closing from a stream Close() never deadlocks smux.
 		m.wg.Add(1)
 		go func() {
@@ -745,6 +1098,7 @@ func (m *PoolManager) handleBrokenSession(sess *StealthSession) {
 	m.mu.Unlock()
 
 	if removed {
+		m.recordClosedSessionStats(sess)
 		_ = sess.Close()
 		m.failover.ReportFailure(sess.Family())
 		m.signalMaint()
@@ -758,21 +1112,42 @@ func (m *PoolManager) handleIdleClose() {
 		return
 	}
 	toClose := make([]*StealthSession, 0, len(m.sessions)+len(m.draining))
+	closingSet := make(map[*StealthSession]struct{}, len(m.sessions)+len(m.draining))
 	for _, ms := range m.sessions {
+		ms.sess.draining.Store(true)
 		toClose = append(toClose, ms.sess)
+		closingSet[ms.sess] = struct{}{}
 	}
 	for _, ms := range m.draining {
+		ms.sess.draining.Store(true)
 		toClose = append(toClose, ms.sess)
+		closingSet[ms.sess] = struct{}{}
 	}
-	m.sessions = nil
-	m.draining = nil
 	m.backoffFailures = 0
 	m.nextDialAt = time.Time{}
 	m.mu.Unlock()
 
 	for _, s := range toClose {
+		m.recordClosedSessionStats(s)
 		_ = s.Close()
 	}
+
+	m.mu.Lock()
+	keptSess := m.sessions[:0]
+	for _, ms := range m.sessions {
+		if _, closed := closingSet[ms.sess]; !closed {
+			keptSess = append(keptSess, ms)
+		}
+	}
+	m.sessions = keptSess
+	keptDrain := m.draining[:0]
+	for _, ms := range m.draining {
+		if _, closed := closingSet[ms.sess]; !closed {
+			keptDrain = append(keptDrain, ms)
+		}
+	}
+	m.draining = keptDrain
+	m.mu.Unlock()
 }
 
 func (m *PoolManager) handleKeepalive() {
@@ -1012,6 +1387,7 @@ func (m *PoolManager) runMaintenancePass(ctx context.Context, maxDelay time.Dura
 	m.mu.Unlock()
 
 	for _, s := range toForceClose {
+		m.recordClosedSessionStats(s)
 		_ = s.Close()
 	}
 
@@ -1443,10 +1819,13 @@ func (d *PcapSessionDialer) registerSnapshotSub(family string, u snapshotUpdater
 	}
 }
 
-// DialSession opens a fresh libpcap RawTransport on the exact per-family NIC,
-// executes Shadow TCP + uTLS 1.3 handshake, and wraps the established
-// StealthPacketConn in a KCP+smux StealthSession.
-func (d *PcapSessionDialer) DialSession(ctx context.Context, req DialRequest) (*StealthSession, error) {
+// DialSubflow opens a fresh AF_PACKET RawTransport + StealthPacketConn suitable for
+// attaching as a secondary Active-Active Multi-Path subflow to an existing StealthSession.
+func (d *PcapSessionDialer) DialSubflow(ctx context.Context, req DialRequest) (net.PacketConn, error) {
+	return d.dialStealthPacketConn(ctx, req)
+}
+
+func (d *PcapSessionDialer) dialStealthPacketConn(ctx context.Context, req DialRequest) (*wire.StealthPacketConn, error) {
 	d.snapMu.RLock()
 	snap := SnapshotForFamily(d.curSnap, req.Family)
 	d.snapMu.RUnlock()
@@ -1490,13 +1869,22 @@ func (d *PcapSessionDialer) DialSession(ctx context.Context, req DialRequest) (*
 		}, nil
 	}
 
-	pktConn, err := wire.DialAutoStealthPacketConn(ctx, newTransport, wire.ClientConnOptions{
+	params, err := d.cfg.Transport.ResolveKCPParams()
+	if err != nil {
+		return nil, fmt.Errorf("pool: resolve KCP params: %w", err)
+	}
+
+	return wire.DialAutoStealthPacketConn(ctx, newTransport, wire.ClientConnOptions{
 		RemoteAddr:  req.RemoteAddr,
 		IfaceMTU:    d.ifaceMTU,
+		BaseMTUIPv4: d.cfg.Network.MTUIPv4,
+		BaseMTUIPv6: d.cfg.Network.MTUIPv6,
 		StealthMode: stealthMode,
+		Profile:     d.cfg.Transport.Profile,
 		TLS: tls13.ClientOptions{
 			SNI:         d.cfg.Stealth.SNI,
 			Fingerprint: d.cfg.Stealth.UTLSFingerprint,
+			Cipher:      d.cfg.Stealth.EffectiveCipher(),
 			PSK:         d.psk,
 			RootCAs:     d.rootCAs,
 		},
@@ -1505,7 +1893,20 @@ func (d *PcapSessionDialer) DialSession(ctx context.Context, req DialRequest) (*
 		InitialPadPackets:       d.cfg.Stealth.InitialPadPacketsCount(),
 		PadMinBytes:             d.cfg.Stealth.PadMinBytes,
 		PadMaxBytes:             d.cfg.Stealth.PadMaxBytes,
+		RecordCoalesce:          d.cfg.Stealth.EffectiveRecordCoalesce(),
+		CoalesceMaxSegments:     d.cfg.Stealth.EffectiveCoalesceMaxSegments(),
+		ControlPadMaxBytes:      d.cfg.Stealth.EffectiveControlPadMaxBytes(),
+		Pacing:                  BuildPacerOptions(d.cfg, params),
+		PLPMTUD:                 BuildPLPMTUDOptions(d.cfg),
+		Desync:                  BuildDesyncConfig(d.cfg, req.DesyncStrategy),
 	})
+}
+
+// DialSession opens a fresh AF_PACKET RawTransport on the exact per-family NIC,
+// executes Shadow TCP + uTLS 1.3 (or stateless_psk) handshake, and wraps the established
+// StealthPacketConn in a v2 irproto or legacy KCP+smux StealthSession.
+func (d *PcapSessionDialer) DialSession(ctx context.Context, req DialRequest) (*StealthSession, error) {
+	pktConn, err := d.dialStealthPacketConn(ctx, req)
 	if err != nil {
 		return nil, err
 	}

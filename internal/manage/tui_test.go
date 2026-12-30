@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -316,5 +317,180 @@ func TestTUIModel_DashboardActionsModalsAndNoColor(t *testing.T) {
 	}
 	if len(fw.removed) != 1 || fw.removed[0] != "node02" {
 		t.Fatalf("expected firewall removed for node02, got %v", fw.removed)
+	}
+}
+
+func TestTUIModel_BattleTelemetryFullV3And80ColSafe(t *testing.T) {
+	dir := t.TempDir()
+	statusAddr := startFakeStatusServer(t,
+		status.Snapshot{
+			Instance:             "eu01",
+			Role:                 irconfig.RoleIran,
+			Engine:               irconfig.EngineV2,
+			Profile:              irconfig.ProfileBalanced,
+			ActiveStealthMode:    irconfig.StealthModeTLS13Real,
+			ActiveDesyncStrategy: irconfig.DesyncStrategySplitDisorder,
+			FirewallBackend:      "ebpf_tcx",
+			Cipher:               irconfig.CipherAES128GCM,
+			MTU:                  1320,
+			ActiveFamily:         "ipv6",
+			FailoverState:        "preferred_active",
+			RSTCanaryOK:          true,
+			RSTLeaks:             0,
+			ActiveStreams:        14,
+			TotalRotations:       2,
+			WireOverheadRatio:    1.12,
+			UDPBypassPackets:     325,
+			BtlBwMbps:            92.4,
+			SRTTMs:               42.6,
+			LossRate:             0.012,
+			FECRatio:             0.10,
+			RetransmitRate:       0.004,
+			ActivePaths:          2,
+			PathStats: []status.PathStatus{
+				{
+					PathID:    0,
+					Family:    "ipv6",
+					SRTTMs:    39.1,
+					LossRate:  0.005,
+					BtlBwMbps: 61.2,
+					Degraded:  false,
+				},
+				{
+					PathID:    1,
+					Family:    "ipv4",
+					SRTTMs:    58.4,
+					LossRate:  0.045,
+					BtlBwMbps: 31.2,
+					Degraded:  true,
+				},
+			},
+			Sessions: []status.SessionStatus{
+				{
+					ID:            "sess-v3",
+					Engine:        irconfig.EngineV2,
+					Family:        "ipv6",
+					StealthMode:   irconfig.StealthModeTLS13Real,
+					LocalAddr:     "[2001:db8:1::1]:42000",
+					RemoteAddr:    "[2001:db8:2::20]:9443",
+					AgeSec:        600,
+					ActiveStreams: 14,
+					RTTMs:         42,
+					BytesTx:       1024 * 1024,
+					BytesRx:       2048 * 1024,
+				},
+			},
+		},
+		status.HealthResponse{OK: true, RSTCanaryOK: true},
+		http.StatusOK,
+	)
+
+	if err := WriteConfigAtomic(filepath.Join(dir, "eu01.yaml"), makeIranConfig("eu01", statusAddr, true)); err != nil {
+		t.Fatalf("seed eu01: %v", err)
+	}
+
+	sd := newFakeSystemd(true)
+	sd.states[UnitName("eu01")] = "active"
+	mgr := New(Options{ConfigDir: dir, Systemd: sd})
+
+	renderer := lipgloss.NewRenderer(&bytes.Buffer{})
+	renderer.SetColorProfile(termenv.Ascii)
+	m := newTUIModel(context.Background(), mgr, renderer, true)
+	m.width = 80
+	m.height = 40
+	m = runTUICmd(t, m, m.fetchListCmd())
+
+	inspector := m.renderInspector(80)
+	for _, want := range []string{
+		"BATTLE TELEMETRY",
+		"Engine: v2",
+		"Guard: ebpf_tcx",
+		"Desync: split_disorder",
+		"Cipher: aes128gcm",
+		"MTU: 1320",
+		"BtlBw: 92.4Mbps",
+		"SRTT: 42.6ms",
+		"Loss: 1.2%",
+		"FEC: 10.0%",
+		"Retx: 0.4%",
+		"Overhead: 1.12x",
+		"UDP Bypass: 325",
+		"PATH", "FAMILY", "STATE",
+		"#0", "ipv6", "39.1ms", "0.5%", "61.2Mbps", "OK",
+		"#1", "ipv4", "58.4ms", "4.5%", "31.2Mbps", "DEGRADED",
+	} {
+		if !strings.Contains(inspector, want) {
+			t.Errorf("80-col inspector missing %q:\n%s", want, inspector)
+		}
+	}
+
+	// Verify strict 80-column safety (zero horizontal overflow).
+	for i, line := range strings.Split(inspector, "\n") {
+		if w := lipgloss.Width(line); w > 80 {
+			t.Errorf("inspector line %d overflowed 80 cols (width=%d): %q", i+1, w, line)
+		}
+	}
+}
+
+func TestTUIModel_BattleTelemetryLegacyAndEmptySnapshot(t *testing.T) {
+	// Simulate an older v1.2 daemon returning minimal JSON without v3.0 telemetry fields.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/status" {
+			_, _ = w.Write([]byte(`{"instance":"legacy01","role":"iran","profile":"balanced","active_stealth_mode":"tls13_real","active_family":"ipv4","failover_state":"preferred","rst_canary_ok":true,"rst_leaks":0,"active_streams":0,"sessions":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"rst_canary_ok":true}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	statusAddr := strings.TrimPrefix(srv.URL, "http://")
+	client := NewStatusClient()
+	snap, err := client.FetchStatus(context.Background(), statusAddr)
+	if err != nil {
+		t.Fatalf("FetchStatus legacy payload failed: %v", err)
+	}
+	if snap.Instance != "legacy01" || len(snap.PathStats) != 0 || snap.FirewallBackend != "" {
+		t.Fatalf("unexpected decoded legacy snapshot: %+v", snap)
+	}
+
+	dir := t.TempDir()
+	if err := WriteConfigAtomic(filepath.Join(dir, "legacy01.yaml"), makeIranConfig("legacy01", statusAddr, false)); err != nil {
+		t.Fatalf("seed legacy01: %v", err)
+	}
+	sd := newFakeSystemd(true)
+	sd.states[UnitName("legacy01")] = "active"
+	mgr := New(Options{ConfigDir: dir, Systemd: sd})
+
+	renderer := lipgloss.NewRenderer(&bytes.Buffer{})
+	renderer.SetColorProfile(termenv.Ascii)
+	m := newTUIModel(context.Background(), mgr, renderer, true)
+	m.width = 80
+	m.height = 36
+	m = runTUICmd(t, m, m.fetchListCmd())
+
+	inspector := m.renderInspector(80)
+	for _, want := range []string{
+		"BATTLE TELEMETRY",
+		"Guard: -",
+		"BtlBw: -",
+		"SRTT: -",
+		"Loss: 0.0%",
+		"FEC: 0.0%",
+		"Overhead: -",
+		"UDP Bypass: 0",
+	} {
+		if !strings.Contains(inspector, want) {
+			t.Errorf("legacy inspector missing %q:\n%s", want, inspector)
+		}
+	}
+	// Multi-path table must NOT render when path_stats is empty.
+	if strings.Contains(inspector, "PATH   FAMILY") || strings.Contains(inspector, "DEGRADED") {
+		t.Errorf("legacy inspector unexpectedly rendered multi-path table:\n%s", inspector)
+	}
+	for i, line := range strings.Split(inspector, "\n") {
+		if w := lipgloss.Width(line); w > 80 {
+			t.Errorf("legacy inspector line %d overflowed 80 cols (width=%d): %q", i+1, w, line)
+		}
 	}
 }

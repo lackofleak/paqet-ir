@@ -34,11 +34,11 @@ import (
 type fakeSysInspector struct {
 	kernel      string
 	kernelErr   error
-	privs       PrivilegesInfo
-	privsErr    error
-	libpcapPath string
-	libpcapErr  error
-	snap        netdisc.LinkSnapshot
+	privs        PrivilegesInfo
+	privsErr     error
+	afPacketInfo string
+	afPacketErr  error
+	snap         netdisc.LinkSnapshot
 	snapErr     error
 	offloads    map[string]NICOffloadInfo
 	offloadErr  error
@@ -55,10 +55,10 @@ func newHealthyFakeSys(now time.Time) *fakeSysInspector {
 		kernel: "6.8.0-149-generic",
 		privs: PrivilegesInfo{
 			EffectiveUID: 0,
-			CapEff:       (uint64(1) << unix.CAP_NET_RAW) | (uint64(1) << unix.CAP_NET_ADMIN),
+			CapEff:       (uint64(1) << unix.CAP_NET_RAW) | (uint64(1) << unix.CAP_NET_ADMIN) | (uint64(1) << unix.CAP_BPF) | (uint64(1) << unix.CAP_PERFMON),
 			HasCapEff:    true,
 		},
-		libpcapPath: "/usr/lib/x86_64-linux-gnu/libpcap.so.0.8",
+		afPacketInfo: "TPACKET_V3+sendmmsg (pure-Go, zero libpcap)",
 		snap: netdisc.LinkSnapshot{
 			Timestamp:      now,
 			InterfaceName:  "nic0",
@@ -98,7 +98,7 @@ func (f *fakeSysInspector) KernelRelease() (string, error) { return f.kernel, f.
 func (f *fakeSysInspector) Privileges() (PrivilegesInfo, error) {
 	return f.privs, f.privsErr
 }
-func (f *fakeSysInspector) CheckLibpcap() (string, error) { return f.libpcapPath, f.libpcapErr }
+func (f *fakeSysInspector) CheckAFPacket() (string, error) { return f.afPacketInfo, f.afPacketErr }
 func (f *fakeSysInspector) DiscoverNetwork(context.Context, netdisc.Options) (netdisc.LinkSnapshot, error) {
 	if f.snapErr != nil {
 		return netdisc.LinkSnapshot{}, f.snapErr
@@ -367,16 +367,16 @@ func TestCheckOSAndPrivileges(t *testing.T) {
 		}
 	})
 
-	t.Run("missing_libpcap_fail", func(t *testing.T) {
+	t.Run("afpacket_unavailable_fail", func(t *testing.T) {
 		sys := newHealthyFakeSys(now)
-		sys.libpcapErr = errors.New("libpcap.so.0.8 not found")
+		sys.afPacketErr = errors.New("AF_PACKET TPACKET_V3 unsupported")
 		rep, err := Run(context.Background(), cfg, Options{Sys: sys, Firewall: &fakeFirewallVerifier{applied: true}})
 		if err != nil {
 			t.Fatalf("Run failed: %v", err)
 		}
 		c := findCheck(t, rep, checkNameOSPrivs)
-		if c.Status != StatusFail || !strings.Contains(c.Summary, "libpcap") {
-			t.Fatalf("expected FAIL for missing libpcap, got %+v", c)
+		if c.Status != StatusFail || !strings.Contains(c.Summary, "AF_PACKET") {
+			t.Fatalf("expected FAIL for unavailable AF_PACKET, got %+v", c)
 		}
 	})
 
@@ -964,10 +964,6 @@ func TestHelpersAndNilConfig(t *testing.T) {
 		t.Fatalf("unexpected parseEthtoolOutput result: %+v", off)
 	}
 
-	if path, ok := parseLdconfigForLibpcap([]byte("\tlibpcap.so.0.8 (libc6,x86-64) => /lib/x86_64-linux-gnu/libpcap.so.0.8\n")); !ok || path != "/lib/x86_64-linux-gnu/libpcap.so.0.8" {
-		t.Fatalf("unexpected parseLdconfigForLibpcap result: ok=%v path=%q", ok, path)
-	}
-
 	// Non-root read-only procfs smoke check on Linux host.
 	sys := NewLinuxSystemInspector()
 	if rel, err := sys.KernelRelease(); err != nil || strings.TrimSpace(rel) == "" {
@@ -978,5 +974,236 @@ func TestHelpersAndNilConfig(t *testing.T) {
 	}
 	if _, err := sys.ListeningSockets(); err != nil {
 		t.Fatalf("ListeningSockets failed: %v", err)
+	}
+}
+
+func TestRun_EvadeReadiness_TextAndJSON(t *testing.T) {
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	sys := newHealthyFakeSys(now)
+	cfg := newValidIranConfig()
+	cfg.Stealth.Desync.Strategy = irconfig.DesyncStrategyAuto
+	cfg.Network.Multipath.Enabled = true
+	cfg.Network.Multipath.Mode = irconfig.MultipathModeAuto
+	cfg.Network.Multipath.IPv6Stripes = 2
+	cfg.Network.Multipath.BondDualStack = true
+	cfg.ApplyDefaults()
+
+	hwTrue := true
+	rep, err := Run(context.Background(), cfg, Options{
+		Evade:       true,
+		Sys:         sys,
+		Firewall:    &fakeFirewallVerifier{applied: true, detail: "ebpf_tcx active"},
+		HardwareAES: &hwTrue,
+	})
+	if err != nil {
+		t.Fatalf("Run(--evade) unexpected error: %v", err)
+	}
+	if rep.HasFailures() || rep.Warned != 0 {
+		t.Fatalf("expected zero failures/warnings for healthy S-Tier host, got passed=%d warned=%d failed=%d:\n%s",
+			rep.Passed, rep.Warned, rep.Failed, rep.FormatText())
+	}
+	if rep.Evade == nil {
+		t.Fatalf("expected EvadeReadiness populated in Report")
+	}
+	if !rep.Evade.AFPacketReady || !rep.Evade.CapNetRaw || !rep.Evade.HardwareAES ||
+		rep.Evade.PreferredCipher != "AES-128-GCM (HW AES)" ||
+		!rep.Evade.EBPFTCXReady || rep.Evade.RSTGuardBackend != "ebpf_tcx" ||
+		!rep.Evade.DualStackReady || !rep.Evade.IPv6Slash64Ready || !rep.Evade.MultiPathReady {
+		t.Fatalf("unexpected EvadeReadiness struct: %+v", rep.Evade)
+	}
+
+	txt := rep.FormatText()
+	for _, want := range []string{
+		checkNameEvadeAFPacket,
+		"AF_PACKET TPACKET_V3 ready",
+		checkNameEvadeCrypto,
+		"AES-128-GCM (HW AES)",
+		checkNameEvadeRSTGuard,
+		"eBPF TCX egress guard ready",
+		checkNameEvadeDesync,
+		"none, split_disorder, ttl_poison, stateless_psk, custom_flags, auto",
+		checkNameEvadeMultiPath,
+		"Dual-Stack (IPv4+IPv6) and IPv6 /64 striping ready",
+	} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("FormatText(--evade) missing %q:\n%s", want, txt)
+		}
+	}
+
+	rawJSON, err := rep.FormatJSON()
+	if err != nil {
+		t.Fatalf("FormatJSON failed: %v", err)
+	}
+	var decoded Report
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("unmarshal FormatJSON failed: %v\n%s", err, string(rawJSON))
+	}
+	if decoded.Evade == nil || decoded.Evade.RSTGuardBackend != "ebpf_tcx" || len(decoded.Evade.DesyncStrategies) != 6 {
+		t.Fatalf("unexpected JSON evade block: %+v\nraw:\n%s", decoded.Evade, string(rawJSON))
+	}
+}
+
+func TestRun_EvadeHostOnlyAndLegacyFallback(t *testing.T) {
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("host_only_without_config", func(t *testing.T) {
+		sys := newHealthyFakeSys(now)
+		hwFalse := false
+		rep, err := Run(context.Background(), nil, Options{
+			Evade:       true,
+			Sys:         sys,
+			HardwareAES: &hwFalse,
+		})
+		if err != nil {
+			t.Fatalf("Run(nil, Evade:true) unexpected error: %v", err)
+		}
+		if rep.Instance != "host" || rep.Role != "evade" || len(rep.Checks) != 5 {
+			t.Fatalf("unexpected host-only evade report metadata/checks: instance=%q role=%q checks=%d",
+				rep.Instance, rep.Role, len(rep.Checks))
+		}
+		if rep.HasFailures() {
+			t.Fatalf("unexpected failures:\n%s", rep.FormatText())
+		}
+		if rep.Evade == nil || rep.Evade.HardwareAES || rep.Evade.PreferredCipher != "ChaCha20-Poly1305" {
+			t.Fatalf("expected ChaCha20-Poly1305 when HardwareAES=false, got %+v", rep.Evade)
+		}
+		if !strings.Contains(rep.FormatText(), "ChaCha20-Poly1305") {
+			t.Fatalf("expected ChaCha20-Poly1305 in text output:\n%s", rep.FormatText())
+		}
+	})
+
+	t.Run("kernel_lt_6_6_nftables_fallback_and_single_stack", func(t *testing.T) {
+		sys := newHealthyFakeSys(now)
+		sys.kernel = "5.15.0-101-generic"
+		sys.snap.IPv6 = nil
+		hwFalse := false
+
+		cfg := newValidIranConfig()
+		cfg.Network.Mode = irconfig.ModeIPv4
+		cfg.Network.PeerIPv6 = ""
+		cfg.Firewall.Backend = irconfig.FirewallBackendAuto
+		cfg.ApplyDefaults()
+
+		rep, err := Run(context.Background(), cfg, Options{
+			Evade:       true,
+			Sys:         sys,
+			Firewall:    &fakeFirewallVerifier{applied: true, detail: "nftables active"},
+			HardwareAES: &hwFalse,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if rep.HasFailures() {
+			t.Fatalf("expected warnings (not failures) on kernel 5.15 auto fallback:\n%s", rep.FormatText())
+		}
+		if rep.Evade == nil || rep.Evade.EBPFTCXReady || rep.Evade.RSTGuardBackend != "nftables" || rep.Evade.MultiPathReady {
+			t.Fatalf("unexpected legacy EvadeReadiness: %+v", rep.Evade)
+		}
+		if !strings.Contains(rep.FormatText(), "nftables fallback ready") {
+			t.Fatalf("expected nftables fallback notice in output:\n%s", rep.FormatText())
+		}
+
+		// Explicitly forcing firewall.backend=ebpf on kernel < 6.6 must FAIL.
+		cfg.Firewall.Backend = irconfig.FirewallBackendEBPF
+		repStrict, err := Run(context.Background(), cfg, Options{
+			Evade:       true,
+			Sys:         sys,
+			Firewall:    &fakeFirewallVerifier{applied: true, detail: "nftables active"},
+			HardwareAES: &hwFalse,
+		})
+		if err != nil {
+			t.Fatalf("Run strict ebpf failed: %v", err)
+		}
+		if !repStrict.HasFailures() {
+			t.Fatalf("expected FAIL when firewall.backend=ebpf on kernel 5.15:\n%s", repStrict.FormatText())
+		}
+	})
+
+	t.Run("kernel_ge_6_6_missing_cap_bpf_perfmon_warns_and_falls_back", func(t *testing.T) {
+		sys := newHealthyFakeSys(now)
+		// Only CAP_NET_RAW + CAP_NET_ADMIN (missing CAP_BPF + CAP_PERFMON).
+		sys.privs.CapEff = (uint64(1) << unix.CAP_NET_RAW) | (uint64(1) << unix.CAP_NET_ADMIN)
+		hwTrue := true
+
+		cfg := newValidIranConfig()
+		cfg.Firewall.Backend = irconfig.FirewallBackendAuto
+		cfg.ApplyDefaults()
+
+		rep, err := Run(context.Background(), cfg, Options{
+			Evade:       true,
+			Sys:         sys,
+			Firewall:    &fakeFirewallVerifier{applied: true, detail: "nftables active"},
+			HardwareAES: &hwTrue,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if rep.HasFailures() {
+			t.Fatalf("expected WARN (not FAIL) when CAP_BPF/CAP_PERFMON missing in auto mode:\n%s", rep.FormatText())
+		}
+		if rep.Evade == nil || rep.Evade.EBPFTCXReady || rep.Evade.RSTGuardBackend != "nftables" {
+			t.Fatalf("expected ebpf_tcx_ready=false and nftables fallback without CAP_BPF/CAP_PERFMON, got %+v", rep.Evade)
+		}
+		if !strings.Contains(rep.FormatText(), "CAP_BPF") {
+			t.Fatalf("expected CAP_BPF guidance in output:\n%s", rep.FormatText())
+		}
+
+		// Explicitly forcing firewall.backend=ebpf without CAP_BPF+CAP_PERFMON must FAIL.
+		cfg.Firewall.Backend = irconfig.FirewallBackendEBPF
+		repStrict, err := Run(context.Background(), cfg, Options{
+			Evade:       true,
+			Sys:         sys,
+			Firewall:    &fakeFirewallVerifier{applied: true, detail: "nftables active"},
+			HardwareAES: &hwTrue,
+		})
+		if err != nil {
+			t.Fatalf("Run strict ebpf failed: %v", err)
+		}
+		if !repStrict.HasFailures() {
+			t.Fatalf("expected FAIL when firewall.backend=ebpf lacks CAP_BPF+CAP_PERFMON:\n%s", repStrict.FormatText())
+		}
+	})
+}
+
+func TestSystemdUnit_GrantsBPFAndPerfmonWithoutSysAdmin(t *testing.T) {
+	unitPath := filepath.Join("..", "..", "deploy", "systemd", "paqet-ir@.service")
+	raw, err := os.ReadFile(unitPath)
+	if err != nil {
+		t.Fatalf("read systemd unit %s: %v", unitPath, err)
+	}
+	content := string(raw)
+	for _, want := range []string{
+		"CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_BPF CAP_PERFMON",
+		"AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN CAP_BPF CAP_PERFMON",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("systemd unit missing %q", want)
+		}
+	}
+	if strings.Contains(content, "CAP_SYS_ADMIN") {
+		t.Errorf("systemd unit must NOT grant CAP_SYS_ADMIN")
+	}
+}
+
+func TestParseKernelMajorMinor(t *testing.T) {
+	cases := []struct {
+		in      string
+		major   int
+		minor   int
+		wantOK  bool
+	}{
+		{in: "6.8.0-149-generic", major: 6, minor: 8, wantOK: true},
+		{in: "6.6.1", major: 6, minor: 6, wantOK: true},
+		{in: "5.15.0-101-generic", major: 5, minor: 15, wantOK: true},
+		{in: "6.12", major: 6, minor: 12, wantOK: true},
+		{in: "", wantOK: false},
+		{in: "invalid", wantOK: false},
+	}
+	for _, tc := range cases {
+		maj, min, ok := parseKernelMajorMinor(tc.in)
+		if ok != tc.wantOK || maj != tc.major || min != tc.minor {
+			t.Errorf("parseKernelMajorMinor(%q) = (%d, %d, %v), want (%d, %d, %v)",
+				tc.in, maj, min, ok, tc.major, tc.minor, tc.wantOK)
+		}
 	}
 }

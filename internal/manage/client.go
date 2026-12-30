@@ -47,7 +47,10 @@ func statusBaseURL(listenAddr string) (string, error) {
 	return "http://" + addr, nil
 }
 
-// FetchStatus queries GET http://<listenAddr>/status.
+// FetchStatus queries GET http://<listenAddr>/status and decodes all v3.0
+// telemetry fields (engine, firewall_backend, active_desync_strategy, cipher,
+// mtu, BtlBw/SRTT/Loss/FEC/Retransmit/Overhead/UDPBypass/RSTLeaks, path_stats)
+// while remaining backward-compatible when older daemons omit optional fields.
 func (c *StatusClient) FetchStatus(ctx context.Context, listenAddr string) (*status.Snapshot, error) {
 	baseURL, err := statusBaseURL(listenAddr)
 	if err != nil {

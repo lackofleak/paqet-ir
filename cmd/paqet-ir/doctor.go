@@ -25,20 +25,24 @@ func newDoctorCmd() *cobra.Command {
 		cfgPath string
 		asJSON  bool
 		live    bool
+		evade   bool
 		timeout time.Duration
 	)
 
 	cmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "Run preflight diagnostics for a paqet-ir instance",
-		Long:  "Checks Linux capabilities, libpcap, config security, netdisc routes/MTU/offloads, TLS certs & SNI, port conflicts, firewall rules, and optional live peer handshake.",
+		Long:  "Checks Linux capabilities, pure-Go AF_PACKET TPACKET_V3, config security, netdisc routes/MTU/offloads, TLS certs & SNI, port conflicts, firewall rules, optional live peer handshake (--live), and v3.0 S-Tier evasion readiness (--evade).",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if cfgPath == "" {
-				return fmt.Errorf("-c / --config is required")
-			}
-			cfg, err := irconfig.Load(cfgPath)
-			if err != nil {
-				return err
+			var cfg *irconfig.Config
+			if cfgPath != "" {
+				var err error
+				cfg, err = irconfig.Load(cfgPath)
+				if err != nil {
+					return err
+				}
+			} else if !evade {
+				return fmt.Errorf("-c / --config is required (or pass --evade for host S-Tier readiness check)")
 			}
 
 			baseCtx := cmd.Context()
@@ -50,6 +54,7 @@ func newDoctorCmd() *cobra.Command {
 
 			report, err := doctor.Run(ctx, cfg, doctor.Options{
 				Live:     live,
+				Evade:    evade,
 				Timeout:  timeout,
 				Firewall: firewallVerifierAdapter{},
 			})
@@ -75,11 +80,11 @@ func newDoctorCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVarP(&cfgPath, "config", "c", "", "path to paqet-ir YAML config file (required)")
+	cmd.Flags().StringVarP(&cfgPath, "config", "c", "", "path to paqet-ir YAML config file (required unless --evade)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "output diagnostic report as JSON")
 	cmd.Flags().BoolVar(&live, "live", false, "run active peer TLS 1.3 / RST-canary handshake probe")
+	cmd.Flags().BoolVar(&evade, "evade", false, "run v3.0 S-Tier evasion readiness checks (AF_PACKET, HW AES, eBPF TCX, desync, dual-stack/IPv6 /64 multi-path)")
 	cmd.Flags().DurationVar(&timeout, "timeout", 10*time.Second, "timeout for network and live probe checks")
-	_ = cmd.MarkFlagRequired("config")
 
 	return cmd
 }

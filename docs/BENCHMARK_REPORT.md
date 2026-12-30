@@ -151,3 +151,39 @@ Verified on all lab hosts immediately after benchmarking:
 - `pgrep -fa paqet-ir`: Empty on all hosts (zero surviving lab processes).
 - `/tmp/paqet-ir-lab`: Completely deleted on all hosts.
 - Co-located web server and proxy services remained continuously running and untouched throughout testing.
+
+---
+
+## 9. `v2.0.0` Real-World Iran ↔ Europe Field Benchmark (`Iran VPS` ↔ `Europe VPS`)
+
+> **Release Tested:** `paqet-ir v2.0.0` (`CGO_ENABLED=0` pure-Go `AF_PACKET TPACKET_V3` + `sendmmsg`, native `irproto` v2 engine, hardware `AES-128-GCM`, pure-Go `eBPF TCX` Zero-RST Guard)
+> **Sanitized Testbed:** `Iran VPS` (`1 vCPU`) ↔ `Europe VPS` (`2 vCPU`) — `77–92 ms` RTT, `0%` IPv4 / `~5%` IPv6 baseline packet loss. Real IPs, hostnames, and domains omitted per OPSEC policy.
+
+### 9.1 Direct Unencrypted Baseline (`Iran VPS` ↔ `Europe VPS`, IPv6)
+
+| Direction & Parallelism | Direct Throughput | Notes |
+|---|---:|---|
+| **FWD (`-P 1`, Iran → Europe)** | **109.1 Mbps** | Direct unencrypted TCP baseline |
+| **REV (`-P 1`, Europe → Iran)** | **161.2 Mbps** | Direct unencrypted TCP baseline |
+| **REV (`-P 4`, Europe → Iran)** | **205.1 Mbps** | Direct line-rate reference ceiling |
+
+### 9.2 `v2.0.0` Single-Path, Active-Active Multi-Path & Anti-DPI Field Results
+
+| Scenario / Configuration | Direction / Workload | Measured Result | Wire Overhead Ratio | Stalls / `rst_leaks` | Key Behavior |
+|---|---|---:|---:|:---:|---|
+| **Single-Path `v2.0.0`** (`tls13_real`, `ebpf_tcx`, `aes128gcm`) | FWD (`-P 1`) | **111.3 Mbps** | **1.026×** | **0 / 0** | Matches & exceeds direct single-stream TCP baseline |
+| **Single-Path `v2.0.0`** (`tls13_real`, `ebpf_tcx`, `aes128gcm`) | REV (`-P 1`) | **162.7 Mbps** | — | **0 / 0** | Matches direct single-stream REV (`161.2 Mbps`) |
+| **Single-Path `v2.0.0`** (`tls13_real`, `ebpf_tcx`, `aes128gcm`) | REV (`-P 4`) | **184.4 Mbps** | — | **0 / 0** | Sustained multi-stream throughput with 0 stalls |
+| **Active-Active Multi-Path** (`bond_dual_stack`, IPv6 + IPv4) | REV (`-P 4`) | **205.0 Mbps** | **1.128×** | **0 / 0** | **~99.9% of direct line rate** (`205.1 Mbps`); auto-degraded lossy IPv6 path, shifting **94% TX** to clean IPv4 |
+| **Zero-HoL UDP Bypass** (`udp_mode: datagram`) | 5 Mbps UDP stream | **5.00 Mbps** | — | **0 / 0** | **`0.00%` loss**, **`0.564 ms` jitter** |
+| **Interactive QoS Under Bulk Load** (3-tier priority) | 64 B TCP echo during bulk TX | **`91.9 ms` p50** | — | **0 / 0** | Remains at baseline RTT with zero bufferbloat collapse |
+| **Desync: `split_disorder`** | Bulk TCP | **76.1 Mbps** | **1.018×** | **0 / 0** | Out-of-order SNI split handshake + full `irproto` v2 data speed |
+| **Desync: `ttl_poison`** | Bulk TCP | **75.7 Mbps** | **1.018×** | **0 / 0** | Low-TTL decoy handshake injection with negligible overhead |
+| **Emergency Survival** (`stateless_psk` + `rescue` profile) | REV (`-P 1`) | **116.3 Mbps** | — | **0 / 0** | Zero-SYN X25519 PFS + 10:3 FEC sustained >116 Mbps with 0 stalls |
+
+### 9.3 Dataplane Micro-Benchmarks (`go test -bench`, `0 allocs/op`)
+
+| Hot-Path Operation | Latency | Allocations |
+|---|---:|---:|
+| **`EncodeSegmentInto`** (zero-alloc raw L2/L3/L4 Ethernet+IP+TCP frame encoder) | **`373 ns/op`** | **`0 allocs/op`** |
+| **`SealInto` (`AES-128-GCM`, AES-NI)** (TLS 1.3 AppData AEAD encryption) | **`642 ns/op`** | **`0 allocs/op`** |

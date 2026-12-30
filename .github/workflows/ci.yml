@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build-vet-test:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Static pure-Go build (CGO_ENABLED=0)
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/paqet-ir ./cmd/paqet-ir && rm -f /tmp/paqet-ir
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Race-detector test suite
+        run: go test -race -timeout 180s -count=1 ./...

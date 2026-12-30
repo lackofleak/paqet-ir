@@ -115,6 +115,10 @@ type Segment struct {
 	TSVal  uint32
 	TSEcr  uint32
 
+	// Optional anti-DPI desync flag: when true, raw codecs intentionally corrupt the TCP
+	// checksum (used ONLY by ttl_poison decoy segments in poison_mode="badsum").
+	CorruptTCPChecksum bool
+
 	Payload []byte
 }
 
@@ -855,6 +859,24 @@ func (t *TCB) NeedAck() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.needAck
+}
+
+// EstimateRTT computes a live RTT sample from a peer segment's RFC 7323 TSecr timestamp.
+func (t *TCB) EstimateRTT(seg Segment) (time.Duration, bool) {
+	if !seg.HasTS || seg.TSEcr == 0 {
+		return 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.lastTSVal == 0 {
+		return 0, false
+	}
+	nowTS := t.nextTSValLocked()
+	diff := int32(nowTS - seg.TSEcr)
+	if diff < 0 || diff > 60000 {
+		return 0, false
+	}
+	return time.Duration(diff) * time.Millisecond, true
 }
 
 // ShouldDelayedAck reports whether the 40ms delayed-ACK timer has expired.

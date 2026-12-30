@@ -16,11 +16,13 @@ const (
 	MAGIC   byte = 0x50
 	VERSION byte = 0x01
 
-	PPING PType = 0x01
-	PPONG PType = 0x02
-	PTCPF PType = 0x03
-	PTCP  PType = 0x04
-	PUDP  PType = 0x05
+	PPING          PType = 0x01
+	PPONG          PType = 0x02
+	PTCPF          PType = 0x03
+	PTCP           PType = 0x04
+	PUDP           PType = 0x05
+	PUDPDatagram   PType = 0x06
+	PUDPDatagramOK PType = 0x07
 )
 
 const (
@@ -44,9 +46,10 @@ const (
 )
 
 type Proto struct {
-	Type PType
-	Addr *tnet.Addr
-	TCPF []conf.TCPF
+	Type   PType
+	Addr   *tnet.Addr
+	TCPF   []conf.TCPF
+	FlowID uint32
 }
 
 func encodeTCPF(f conf.TCPF) uint16 {
@@ -101,7 +104,7 @@ func (p *Proto) Write(w io.Writer) error {
 	body := make([]byte, 0, 64)
 
 	switch p.Type {
-	case PPING, PPONG:
+	case PPING, PPONG, PUDPDatagramOK:
 		// no body
 
 	case PTCP, PUDP:
@@ -118,6 +121,25 @@ func (p *Proto) Write(w io.Writer) error {
 		body = append(body, byte(len(host)))
 		body = append(body, host...)
 		body = binary.BigEndian.AppendUint16(body, uint16(p.Addr.Port))
+
+	case PUDPDatagram:
+		if p.Addr == nil {
+			return errors.New("protocol: address required")
+		}
+		if p.FlowID == 0 {
+			return errors.New("protocol: flow_id required for PUDPDatagram")
+		}
+		host := []byte(p.Addr.Host)
+		if len(host) > maxHostLen {
+			return fmt.Errorf("protocol: host length %d exceeds max %d", len(host), maxHostLen)
+		}
+		if p.Addr.Port < 0 || p.Addr.Port > maxPort {
+			return fmt.Errorf("protocol: port %d out of range", p.Addr.Port)
+		}
+		body = append(body, byte(len(host)))
+		body = append(body, host...)
+		body = binary.BigEndian.AppendUint16(body, uint16(p.Addr.Port))
+		body = binary.BigEndian.AppendUint32(body, p.FlowID)
 
 	case PTCPF:
 		if len(p.TCPF) > maxTCPFCount {
@@ -157,7 +179,7 @@ func (p *Proto) Read(r io.Reader) error {
 		return fmt.Errorf("protocol: unsupported version 0x%02x (want 0x%02x)", hdr[1], VERSION)
 	}
 	p.Type = hdr[2]
-	p.Addr, p.TCPF = nil, nil
+	p.Addr, p.TCPF, p.FlowID = nil, nil, 0
 
 	n := int(binary.BigEndian.Uint16(hdr[3:]))
 	if n > maxBodyLen {
@@ -169,7 +191,7 @@ func (p *Proto) Read(r io.Reader) error {
 	}
 
 	switch p.Type {
-	case PPING, PPONG:
+	case PPING, PPONG, PUDPDatagramOK:
 		return nil
 
 	case PTCP, PUDP:
@@ -183,6 +205,24 @@ func (p *Proto) Read(r io.Reader) error {
 		host := string(body[1 : 1+hl])
 		port := int(binary.BigEndian.Uint16(body[1+hl:]))
 		p.Addr = &tnet.Addr{Host: host, Port: port}
+		return nil
+
+	case PUDPDatagram:
+		if len(body) < 7 {
+			return errors.New("protocol: truncated udp datagram body")
+		}
+		hl := int(body[0])
+		if hl > maxHostLen || 1+hl+2+4 != len(body) {
+			return fmt.Errorf("protocol: bad host length %d", hl)
+		}
+		host := string(body[1 : 1+hl])
+		port := int(binary.BigEndian.Uint16(body[1+hl : 1+hl+2]))
+		flowID := binary.BigEndian.Uint32(body[1+hl+2 : 1+hl+6])
+		if flowID == 0 {
+			return errors.New("protocol: zero flow_id in PUDPDatagram")
+		}
+		p.Addr = &tnet.Addr{Host: host, Port: port}
+		p.FlowID = flowID
 		return nil
 
 	case PTCPF:

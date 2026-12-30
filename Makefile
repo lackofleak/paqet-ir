@@ -1,4 +1,4 @@
-VERSION    ?= v1.2.0
+VERSION    ?= v2.0.0
 GIT_TAG    ?= $(shell git describe --tags --exact-match 2>/dev/null || echo $(VERSION))
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -21,7 +21,7 @@ test:
 
 build-local:
 	@mkdir -p dist
-	CGO_ENABLED=1 go build -trimpath -ldflags="$(LDFLAGS)" -o dist/paqet-ir-linux-$(ARCH) ./cmd/paqet-ir
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags="$(LDFLAGS)" -o dist/paqet-ir-linux-$(ARCH) ./cmd/paqet-ir
 	cd dist && sha256sum paqet-ir-linux-$(ARCH) > paqet-ir-linux-$(ARCH).sha256
 	@cat dist/paqet-ir-linux-$(ARCH).sha256
 

@@ -76,17 +76,23 @@ func (r ExecRunner) Run(ctx context.Context, stdin string, name string, args ...
 	return outBuf.String(), errBuf.String(), err
 }
 
-// Manager applies, removes, and verifies per-instance firewall rules using a CommandRunner.
+// Manager applies, removes, and verifies per-instance firewall rules using a CommandRunner
+// and optional eBPF TCX egress attacher.
 type Manager struct {
-	runner CommandRunner
+	runner    CommandRunner
+	attachTCX TCXAttachFunc
 }
 
-// NewManager creates a Manager backed by runner (defaults to ExecRunner if nil).
+// NewManager creates a Manager backed by runner (defaults to ExecRunner if nil)
+// and the default pure-Go eBPF TCX egress attacher.
 func NewManager(runner CommandRunner) *Manager {
 	if runner == nil {
 		runner = ExecRunner{}
 	}
-	return &Manager{runner: runner}
+	return &Manager{
+		runner:    runner,
+		attachTCX: defaultAttachTCX,
+	}
 }
 
 // TableName returns the isolated nftables inet table name for an instance:

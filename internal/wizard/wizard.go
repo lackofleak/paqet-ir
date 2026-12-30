@@ -379,9 +379,12 @@ func (s *session) runIran() (*Result, error) {
 		peerV6          string
 		tunnelPort      uint16
 		stealthMode     = irconfig.StealthModeTLS13Real
+		cipher          = irconfig.CipherAuto
 		sni             string
 		psk             string
 		profileDefault  = irconfig.ProfileBalanced
+		engine          = irconfig.EngineV2
+		multipathMode   = irconfig.MultipathModeOff
 		mtuV4           = irconfig.DefaultMTUIPv4
 		mtuV6           = irconfig.DefaultMTUIPv6
 		utlsFingerprint = "chrome"
@@ -401,16 +404,19 @@ func (s *session) runIran() (*Result, error) {
 		peerV6 = tok.PeerIPv6
 		tunnelPort = tok.TunnelPort
 		stealthMode = tok.EffectiveStealthMode()
+		cipher = tok.EffectiveCipher()
 		sni = tok.SNI
 		psk = tok.PSK
 		profileDefault = tok.Profile
+		engine = tok.EffectiveEngine()
+		multipathMode = tok.EffectiveMultipathMode()
 		mtuV4 = tok.MTUIPv4
 		mtuV6 = tok.MTUIPv6
 		utlsFingerprint = tok.UTLSFingerprint
 		zeroChatter = tok.ZeroChatter
 
-		s.printf("Imported Kharej pairing token: instance=%s mode=%s stealth=%s port=%d sni=%s profile=%s\n",
-			tok.Instance, tok.Mode, stealthMode, tok.TunnelPort, tok.SNI, tok.Profile)
+		s.printf("Imported Kharej pairing token: instance=%s mode=%s stealth=%s engine=%s multipath=%s port=%d sni=%s profile=%s\n",
+			tok.Instance, tok.Mode, stealthMode, engine, multipathMode, tok.TunnelPort, tok.SNI, tok.Profile)
 
 		mtuV4, mtuV6 = s.clampImportedMTUs(mtuV4, mtuV6)
 	} else {
@@ -521,6 +527,18 @@ func (s *session) runIran() (*Result, error) {
 		return nil, err
 	}
 
+	var mpCfg irconfig.MultipathConfig
+	if multipathMode != "" && multipathMode != irconfig.MultipathModeOff {
+		mpCfg.Enabled = true
+		mpCfg.Mode = multipathMode
+		if mode == irconfig.ModeDual {
+			mpCfg.BondDualStack = true
+		}
+		if ipv6RotationCIDR != "" {
+			mpCfg.IPv6Stripes = 2
+		}
+	}
+
 	cfg := &irconfig.Config{
 		Role:     irconfig.RoleIran,
 		Instance: instance,
@@ -536,9 +554,11 @@ func (s *session) runIran() (*Result, error) {
 			IPv6RotationCIDR: ipv6RotationCIDR,
 			MTUIPv4:          mtuV4,
 			MTUIPv6:          mtuV6,
+			Multipath:        mpCfg,
 		},
 		Stealth: irconfig.StealthConfig{
 			Mode:            stealthMode,
+			Cipher:          cipher,
 			SNI:             sni,
 			UTLSFingerprint: utlsFingerprint,
 			PSK:             psk,
@@ -552,6 +572,7 @@ func (s *session) runIran() (*Result, error) {
 			RotateMaxDuration: irconfig.D(rotMax),
 		},
 		Transport: irconfig.TransportConfig{
+			Engine:  engine,
 			Profile: profile,
 		},
 		Forwards: forwards,

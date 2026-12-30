@@ -102,6 +102,7 @@ type udpNATEntry struct {
 
 	mu     sync.Mutex
 	stream net.Conn
+	dgram  DatagramConn
 	closed bool
 }
 
@@ -241,6 +242,21 @@ func (u *udpForwarder) runEntry(entry *udpNATEntry) {
 	defer u.wg.Done()
 	defer u.removeAndCloseEntry(entry)
 
+	// Prefer unreliable UDP datagram bypass when supported by the opener/peer,
+	// falling back transparently to reliable stream-mode UDP when unsupported.
+	if dOpener, ok := u.bridge.opener.(DatagramOpener); ok {
+		openCtx, cancel := context.WithTimeout(u.ctx, u.bridge.opts.OpenStreamTimeout)
+		dconn, err := dOpener.OpenDatagramFlow(openCtx, u.fwd.Target)
+		cancel()
+		if err == nil {
+			u.runDatagramEntry(entry, dconn)
+			return
+		}
+		if !errors.Is(err, ErrDatagramUnsupported) {
+			return
+		}
+	}
+
 	openCtx, cancel := context.WithTimeout(u.ctx, u.bridge.opts.OpenStreamTimeout)
 	stream, err := u.bridge.opener.OpenStream(openCtx, irconfig.ProtoUDP, u.fwd.Target)
 	cancel()
@@ -287,6 +303,66 @@ func (u *udpForwarder) runEntry(entry *udpNATEntry) {
 	}
 }
 
+func (u *udpForwarder) runDatagramEntry(entry *udpNATEntry, dconn DatagramConn) {
+	entry.mu.Lock()
+	if entry.closed {
+		entry.mu.Unlock()
+		_ = dconn.Close()
+		return
+	}
+	entry.dgram = dconn
+	entry.mu.Unlock()
+	entry.touch()
+
+	rxCtx, rxCancel := context.WithCancel(u.ctx)
+	defer rxCancel()
+
+	var readerWG sync.WaitGroup
+	readerWG.Add(1)
+	go func() {
+		defer readerWG.Done()
+		defer u.removeAndCloseEntry(entry)
+		for {
+			pkt, err := dconn.RecvDatagram(rxCtx)
+			if err != nil {
+				return
+			}
+			entry.touch()
+			if len(pkt) == 0 {
+				continue
+			}
+			if _, err := u.pc.WriteTo(pkt, entry.remoteAddr); err != nil {
+				if u.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+					return
+				}
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-u.ctx.Done():
+			rxCancel()
+			u.removeAndCloseEntry(entry)
+			readerWG.Wait()
+			return
+		case <-entry.done:
+			rxCancel()
+			u.removeAndCloseEntry(entry)
+			readerWG.Wait()
+			return
+		case pkt := <-entry.sendCh:
+			entry.touch()
+			if err := dconn.SendDatagram(pkt); err != nil {
+				rxCancel()
+				u.removeAndCloseEntry(entry)
+				readerWG.Wait()
+				return
+			}
+		}
+	}
+}
+
 func (u *udpForwarder) readStreamToUDP(entry *udpNATEntry, stream net.Conn) {
 	bufPtr := udpFrameBufPool.Get().(*[]byte)
 	defer udpFrameBufPool.Put(bufPtr)
@@ -312,11 +388,16 @@ func (u *udpForwarder) removeAndCloseEntry(entry *udpNATEntry) {
 		entry.closed = true
 		stream := entry.stream
 		entry.stream = nil
+		dgram := entry.dgram
+		entry.dgram = nil
 		entry.mu.Unlock()
 
 		close(entry.done)
 		if stream != nil {
 			_ = stream.Close()
+		}
+		if dgram != nil {
+			_ = dgram.Close()
 		}
 
 		u.mu.Lock()

@@ -10,12 +10,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -115,100 +113,19 @@ func parseCapEffFromStatus(data []byte) (uint64, bool, error) {
 	return 0, false, scanner.Err()
 }
 
-func (l *linuxSystemInspector) CheckLibpcap() (string, error) {
-	// 1. Check LD_LIBRARY_PATH and standard multiarch directories.
-	var dirs []string
-	if ldPath := strings.TrimSpace(os.Getenv("LD_LIBRARY_PATH")); ldPath != "" {
-		for _, d := range filepath.SplitList(ldPath) {
-			if strings.TrimSpace(d) != "" {
-				dirs = append(dirs, d)
-			}
-		}
-	}
-	dirs = append(dirs,
-		"/lib/x86_64-linux-gnu",
-		"/usr/lib/x86_64-linux-gnu",
-		"/lib/aarch64-linux-gnu",
-		"/usr/lib/aarch64-linux-gnu",
-		"/lib64",
-		"/usr/lib64",
-		"/lib",
-		"/usr/lib",
-		"/usr/local/lib",
-	)
-
-	sonames := []string{"libpcap.so.0.8", "libpcap.so.1", "libpcap.so"}
-	for _, dir := range dirs {
-		for _, name := range sonames {
-			cand := filepath.Join(dir, name)
-			if resolved, ok := verifyELFSharedLib(cand); ok {
-				return resolved, nil
-			}
-		}
-	}
-
-	// 2. Fallback to ldconfig -p cache inspection.
-	for _, bin := range []string{"/sbin/ldconfig", "/usr/sbin/ldconfig", "ldconfig"} {
-		path, err := exec.LookPath(bin)
-		if err != nil {
-			continue
-		}
-		out, err := exec.Command(path, "-p").Output()
-		if err != nil {
-			continue
-		}
-		if libPath, ok := parseLdconfigForLibpcap(out); ok {
-			if resolved, valid := verifyELFSharedLib(libPath); valid {
-				return resolved, nil
-			}
-		}
-		break
-	}
-
-	return "", errors.New("libpcap shared library (libpcap.so.0.8 / libpcap.so.1 / libpcap.so) not found or unreadable")
-}
-
-func verifyELFSharedLib(path string) (string, bool) {
-	fi, err := os.Stat(path)
-	if err != nil || fi.IsDir() || !fi.Mode().IsRegular() {
-		return "", false
-	}
-	f, err := os.Open(path)
+// CheckAFPacket verifies live Linux AF_PACKET SOCK_RAW + TPACKET_V3 kernel & capability readiness
+// (pure-Go raw packet transport requiring zero libpcap/CGo runtime libraries).
+func (l *linuxSystemInspector) CheckAFPacket() (string, error) {
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
-		return "", false
+		return "", fmt.Errorf("AF_PACKET SOCK_RAW socket failed (CAP_NET_RAW required): %w", err)
 	}
-	defer f.Close()
+	defer unix.Close(fd)
 
-	var magic [4]byte
-	if _, err := io.ReadFull(f, magic[:]); err != nil {
-		return "", false
+	if err := unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_VERSION, unix.TPACKET_V3); err != nil {
+		return "", fmt.Errorf("AF_PACKET TPACKET_V3 unsupported by kernel: %w", err)
 	}
-	if magic != [4]byte{0x7f, 'E', 'L', 'F'} {
-		return "", false
-	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved, true
-	}
-	return path, true
-}
-
-func parseLdconfigForLibpcap(out []byte) (string, bool) {
-	scanner := bufio.NewScanner(bytes.NewReader(out))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.Contains(line, "libpcap.so") {
-			continue
-		}
-		idx := strings.Index(line, "=>")
-		if idx < 0 {
-			continue
-		}
-		cand := strings.TrimSpace(line[idx+2:])
-		if cand != "" {
-			return cand, true
-		}
-	}
-	return "", false
+	return "TPACKET_V3+sendmmsg (pure-Go, zero libpcap)", nil
 }
 
 func (l *linuxSystemInspector) DiscoverNetwork(ctx context.Context, opts netdisc.Options) (netdisc.LinkSnapshot, error) {

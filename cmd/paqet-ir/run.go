@@ -20,11 +20,13 @@ import (
 
 	"paqet/internal/bpf"
 	"paqet/internal/bridge"
+	"paqet/internal/firewall"
 	"paqet/internal/irconfig"
 	"paqet/internal/netdisc"
 	"paqet/internal/pool"
 	"paqet/internal/status"
 	"paqet/internal/stealth/canary"
+	"paqet/internal/stealth/record"
 )
 
 const statusShutdownTimeout = 5 * time.Second
@@ -104,6 +106,58 @@ func resolveCanaryTargets(cfg *irconfig.Config, snap netdisc.LinkSnapshot) []can
 	return []canaryTarget{{
 		Interface:  iface,
 		FilterOpts: baseOpts,
+	}}
+}
+
+// resolveGuardTargets computes the distinct NICs and address families for the
+// eBPF TCX egress Zero-RST Guard, matching split-NIC dual-stack hosts safely.
+func resolveGuardTargets(cfg *irconfig.Config, snap netdisc.LinkSnapshot) []firewall.GuardTarget {
+	needV4 := cfg.Network.Mode != irconfig.ModeIPv6 && strings.TrimSpace(cfg.Network.PeerIPv4) != ""
+	needV6 := cfg.Network.Mode != irconfig.ModeIPv4 &&
+		(strings.TrimSpace(cfg.Network.PeerIPv6) != "" || strings.TrimSpace(cfg.Network.IPv6RotationCIDR) != "")
+
+	var v4Iface, v6Iface string
+	if snap.IPv4 != nil {
+		v4Iface = strings.TrimSpace(snap.IPv4.InterfaceName)
+	}
+	if snap.IPv6 != nil {
+		v6Iface = strings.TrimSpace(snap.IPv6.InterfaceName)
+	}
+
+	if v4Iface != "" && v6Iface != "" && v4Iface != v6Iface {
+		var targets []firewall.GuardTarget
+		if needV4 {
+			targets = append(targets, firewall.GuardTarget{
+				Interface:  v4Iface,
+				EnableIPv4: true,
+			})
+		}
+		if needV6 {
+			targets = append(targets, firewall.GuardTarget{
+				Interface:  v6Iface,
+				EnableIPv6: true,
+			})
+		}
+		if len(targets) > 0 {
+			return targets
+		}
+	}
+
+	iface := strings.TrimSpace(snap.InterfaceName)
+	if iface == "" {
+		if v4Iface != "" {
+			iface = v4Iface
+		} else {
+			iface = v6Iface
+		}
+	}
+	if iface == "" || (!needV4 && !needV6) {
+		return nil
+	}
+	return []firewall.GuardTarget{{
+		Interface:  iface,
+		EnableIPv4: needV4,
+		EnableIPv6: needV6,
 	}}
 }
 
@@ -242,21 +296,49 @@ func convertLinkSnapshot(snap netdisc.LinkSnapshot, ok bool) *status.LinkSnapsho
 	return view
 }
 
+func convertPathStats(in []pool.PathStats) []status.PathStatus {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]status.PathStatus, 0, len(in))
+	for _, p := range in {
+		out = append(out, status.PathStatus{
+			SessionID: p.SessionID,
+			PathID:    p.PathID,
+			Family:    p.Family,
+			SRTTMs:    p.SRTTMs,
+			LossRate:  p.LossRate,
+			BtlBwMbps: p.BtlBwMbps,
+			TxPackets: p.TxPackets,
+			Degraded:  p.Degraded,
+		})
+	}
+	return out
+}
+
 func convertSessions(in []pool.SessionStats) []status.SessionStatus {
 	out := make([]status.SessionStatus, 0, len(in))
 	for _, s := range in {
 		out = append(out, status.SessionStatus{
-			ID:            s.ID,
-			Family:        s.Family,
-			StealthMode:   s.StealthMode,
-			LocalAddr:     s.LocalAddr,
-			RemoteAddr:    s.RemoteAddr,
-			AgeSec:        s.AgeSec,
-			Draining:      s.Draining,
-			ActiveStreams: s.ActiveStreams,
-			BytesTx:       s.BytesTx,
-			BytesRx:       s.BytesRx,
-			RTTMs:         s.RTTMs,
+			ID:             s.ID,
+			Engine:         s.Engine,
+			Family:         s.Family,
+			StealthMode:    s.StealthMode,
+			LocalAddr:      s.LocalAddr,
+			RemoteAddr:     s.RemoteAddr,
+			AgeSec:         s.AgeSec,
+			Draining:       s.Draining,
+			ActiveStreams:  s.ActiveStreams,
+			BytesTx:        s.BytesTx,
+			BytesRx:        s.BytesRx,
+			RTTMs:          s.RTTMs,
+			BtlBwMbps:      s.BtlBwMbps,
+			SRTTMs:         s.SRTTMs,
+			LossRate:       s.LossRate,
+			FECRatio:       s.FECRatio,
+			RetransmitRate: s.RetransmitRate,
+			ActivePaths:    s.ActivePaths,
+			PathStats:      convertPathStats(s.PathStats),
 		})
 	}
 	return out
@@ -294,6 +376,17 @@ func buildSnapshotProvider(
 	getServerStats func() *pool.ServerStats,
 	tracker *canaryTracker,
 ) status.SnapshotProvider {
+	return buildSnapshotProviderWithFirewall(cfg, latestSnap, getPoolStats, getServerStats, tracker, nil)
+}
+
+func buildSnapshotProviderWithFirewall(
+	cfg *irconfig.Config,
+	latestSnap func() (netdisc.LinkSnapshot, bool),
+	getPoolStats func() *pool.PoolStats,
+	getServerStats func() *pool.ServerStats,
+	tracker *canaryTracker,
+	getFirewallBackend func() string,
+) status.SnapshotProvider {
 	return status.SnapshotFunc(func() status.Snapshot {
 		var (
 			linkSnap netdisc.LinkSnapshot
@@ -315,30 +408,91 @@ func buildSnapshotProvider(
 		if cfg.Stealth.Mode == irconfig.StealthModeStatelessPSK {
 			defaultStealth = irconfig.StealthModeStatelessPSK
 		}
+		defaultDesync := cfg.Stealth.Desync.EffectiveStrategy()
+		if defaultDesync == irconfig.DesyncStrategyAuto || defaultDesync == "" {
+			defaultDesync = irconfig.DesyncStrategyNone
+		}
+		fwBackend := firewall.ActiveBackendDisabled
+		if getFirewallBackend != nil {
+			if b := strings.TrimSpace(getFirewallBackend()); b != "" {
+				fwBackend = b
+			}
+		}
+
+		cipherName := cfg.Stealth.EffectiveCipher()
+		if cipherName == irconfig.CipherAuto {
+			if record.HasHardwareAES() {
+				cipherName = irconfig.CipherAES128GCM
+			} else {
+				cipherName = irconfig.CipherChaCha20Poly1305
+			}
+		}
+
+		resolveMTU := func(activeFamily string) int {
+			switch activeFamily {
+			case "ipv6":
+				return cfg.Network.MTUIPv6
+			case "ipv4":
+				return cfg.Network.MTUIPv4
+			default:
+				if cfg.Network.Mode == irconfig.ModeIPv6 || (cfg.Network.Mode == irconfig.ModeDual && cfg.Network.PreferIPv6Enabled()) {
+					return cfg.Network.MTUIPv6
+				}
+				return cfg.Network.MTUIPv4
+			}
+		}
 
 		out := status.Snapshot{
-			Instance:          cfg.Instance,
-			Role:              cfg.Role,
-			Profile:           cfg.Transport.Profile,
-			ActiveStealthMode: defaultStealth,
-			LinkSnapshot:      convertLinkSnapshot(linkSnap, hasSnap),
-			RSTCanaryOK:       rstOK,
-			RSTLeaks:          rstLeaks,
-			Degraded:          degraded,
-			DegradedReason:    degradedReason,
-			Sessions:          []status.SessionStatus{},
+			Instance:             cfg.Instance,
+			Role:                 cfg.Role,
+			Engine:               cfg.Transport.EffectiveEngine(),
+			Profile:              cfg.Transport.Profile,
+			ActiveStealthMode:    defaultStealth,
+			ActiveDesyncStrategy: defaultDesync,
+			FirewallBackend:      fwBackend,
+			Cipher:               cipherName,
+			MTU:                  resolveMTU(""),
+			LinkSnapshot:         convertLinkSnapshot(linkSnap, hasSnap),
+			RSTCanaryOK:          rstOK,
+			RSTLeaks:             rstLeaks,
+			Degraded:             degraded,
+			DegradedReason:       degradedReason,
+			Sessions:             []status.SessionStatus{},
 		}
 
 		if getPoolStats != nil {
 			if ps := getPoolStats(); ps != nil {
+				if ps.Engine != "" {
+					out.Engine = ps.Engine
+				}
 				out.ActiveFamily = ps.ActiveFamily
+				if ps.ActiveMTU > 0 {
+					out.MTU = ps.ActiveMTU
+				} else {
+					out.MTU = resolveMTU(out.ActiveFamily)
+				}
 				if ps.ActiveStealthMode != "" {
 					out.ActiveStealthMode = ps.ActiveStealthMode
+				}
+				if ps.ActiveDesyncStrategy != "" {
+					out.ActiveDesyncStrategy = ps.ActiveDesyncStrategy
 				}
 				out.FailoverState = ps.FailoverState
 				out.IdleSleeping = ps.IdleSleeping
 				out.TotalRotations = ps.TotalRotations
 				out.ActiveStreams = ps.ActiveStreams
+				out.TxWireBytes = ps.TxWireBytes
+				out.TxPayloadBytes = ps.TxPayloadBytes
+				out.WireOverheadRatio = ps.WireOverheadRatio
+				out.PacedPackets = ps.PacedPackets
+				out.UDPBypassPackets = ps.UDPBypassPackets
+				out.BtlBwMbps = ps.BtlBwMbps
+				out.SRTTMs = ps.SRTTMs
+				out.LossRate = ps.LossRate
+				out.FECRatio = ps.FECRatio
+				out.RetransmitRate = ps.RetransmitRate
+				out.ActivePaths = ps.ActivePaths
+				out.PathStats = convertPathStats(ps.PathStats)
 				out.Sessions = convertSessions(ps.Sessions)
 				return out
 			}
@@ -346,11 +500,31 @@ func buildSnapshotProvider(
 
 		if getServerStats != nil {
 			if ss := getServerStats(); ss != nil {
+				if ss.Engine != "" {
+					out.Engine = ss.Engine
+				}
 				out.ActiveFamily, out.FailoverState = resolveKharejFamilyState(cfg, linkSnap, hasSnap)
+				if ss.ActiveMTU > 0 {
+					out.MTU = ss.ActiveMTU
+				} else {
+					out.MTU = resolveMTU(out.ActiveFamily)
+				}
 				if ss.ActiveStealthMode != "" {
 					out.ActiveStealthMode = ss.ActiveStealthMode
 				}
 				out.ActiveStreams = ss.ActiveStreams
+				out.TxWireBytes = ss.TxWireBytes
+				out.TxPayloadBytes = ss.TxPayloadBytes
+				out.WireOverheadRatio = ss.WireOverheadRatio
+				out.PacedPackets = ss.PacedPackets
+				out.UDPBypassPackets = ss.UDPBypassPackets
+				out.BtlBwMbps = ss.BtlBwMbps
+				out.SRTTMs = ss.SRTTMs
+				out.LossRate = ss.LossRate
+				out.FECRatio = ss.FECRatio
+				out.RetransmitRate = ss.RetransmitRate
+				out.ActivePaths = ss.ActivePaths
+				out.PathStats = convertPathStats(ss.PathStats)
 				out.Sessions = convertSessions(ss.Sessions)
 				return out
 			}
@@ -433,13 +607,16 @@ func runInstance(parentCtx context.Context, configPath string) error {
 
 	// Track runtime components for strictly ordered graceful shutdown.
 	var (
-		brPtr        atomic.Pointer[bridge.Bridge]
-		poolMgrPtr   atomic.Pointer[pool.PoolManager]
-		dialerPtr    atomic.Pointer[pool.PcapSessionDialer]
-		srvRunnerPtr atomic.Pointer[pool.ServerRunner]
-		statusSrv    *status.Server
-		shutdownOnce sync.Once
+		brPtr         atomic.Pointer[bridge.Bridge]
+		poolMgrPtr    atomic.Pointer[pool.PoolManager]
+		dialerPtr     atomic.Pointer[pool.PcapSessionDialer]
+		srvRunnerPtr  atomic.Pointer[pool.ServerRunner]
+		statusSrv     *status.Server
+		fwGuard       *firewall.ActiveGuard
+		fwBackendVal  atomic.Value
+		shutdownOnce  sync.Once
 	)
+	fwBackendVal.Store(firewall.ActiveBackendDisabled)
 
 	tracker := newCanaryTracker(func(ev canary.LeakEvent) {
 		logger.Error("RST-leak canary tripped; initiating fail-closed shutdown",
@@ -488,10 +665,71 @@ func runInstance(parentCtx context.Context, configPath string) error {
 			if err := tracker.CloseAll(); err != nil {
 				logger.Warn("canary monitor close error", "instance", cfg.Instance, "err", err)
 			}
+			// 5. Detach eBPF TCX egress guard / remove runtime-owned firewall rules last
+			// so graceful FIN teardown never leaks a kernel RST.
+			if fwGuard != nil {
+				fwCtx, fwCancel := context.WithTimeout(context.Background(), statusShutdownTimeout)
+				if err := fwGuard.Close(fwCtx); err != nil {
+					logger.Warn("firewall guard close error", "instance", cfg.Instance, "err", err)
+				}
+				fwCancel()
+			}
 			runCancel()
 		})
 	}
 	defer cleanup()
+
+	// 2b. Activate kernel Zero-RST firewall backend (eBPF TCX egress with automatic nftables fallback).
+	guardTargets := resolveGuardTargets(cfg, initialSnap)
+	guard, fwErr := firewall.ActivateGuard(runCtx, cfg, guardTargets)
+	if fwErr == nil {
+		fwGuard = guard
+		fwBackendVal.Store(guard.Backend())
+		switch {
+		case guard.Backend() == firewall.ActiveBackendEBPFTCX:
+			logger.Info("eBPF TCX egress zero-RST guard active",
+				"instance", cfg.Instance,
+				"firewall_backend", guard.Backend(),
+				"notrack_applied", guard.NotrackApplied(),
+				"interfaces", len(guardTargets),
+			)
+		case guard.FallbackReason() != "":
+			logger.Warn("eBPF TCX egress guard unavailable; fell back to nftables",
+				"instance", cfg.Instance,
+				"firewall_backend", guard.Backend(),
+				"reason", guard.FallbackReason(),
+			)
+		default:
+			logger.Info("firewall guard active",
+				"instance", cfg.Instance,
+				"firewall_backend", guard.Backend(),
+			)
+		}
+	} else {
+		requestedBackend := cfg.Firewall.EffectiveBackend()
+		if requestedBackend == irconfig.FirewallBackendEBPF {
+			return fmt.Errorf("activate required eBPF TCX egress guard: %w", fwErr)
+		}
+		// Check whether per-instance nftables/iptables rules were already applied externally
+		// (e.g., via `paqet-ir fw apply` or systemd ExecStartPre).
+		if applied, detail, verifyErr := firewall.VerifyApplied(runCtx, cfg); verifyErr == nil && applied {
+			fwBackendVal.Store(firewall.ActiveBackendNFTables)
+			logger.Info("using pre-applied host firewall rules",
+				"instance", cfg.Instance,
+				"firewall_backend", firewall.ActiveBackendNFTables,
+				"detail", detail,
+			)
+		} else if requestedBackend == irconfig.FirewallBackendNFTables {
+			return fmt.Errorf("activate nftables firewall: %w", fwErr)
+		} else {
+			fwBackendVal.Store(firewall.ActiveBackendDisabled)
+			logger.Warn("firewall guard disabled (neither eBPF TCX nor nftables available); relying on RST-leak canary",
+				"instance", cfg.Instance,
+				"firewall_backend", firewall.ActiveBackendDisabled,
+				"err", fwErr,
+			)
+		}
+	}
 
 	// 3. Start outbound RST-leak canary monitor(s) on all distinct active NICs.
 	if cfg.Stealth.RSTCanaryEnabled() {
@@ -515,7 +753,7 @@ func runInstance(parentCtx context.Context, configPath string) error {
 
 	// 4. Start loopback-only JSON status HTTP server when enabled.
 	if cfg.Status.Enabled {
-		provider := buildSnapshotProvider(
+		provider := buildSnapshotProviderWithFirewall(
 			cfg,
 			watcher.Latest,
 			func() *pool.PoolStats {
@@ -533,6 +771,12 @@ func runInstance(parentCtx context.Context, configPath string) error {
 				return nil
 			},
 			tracker,
+			func() string {
+				if v, ok := fwBackendVal.Load().(string); ok {
+					return v
+				}
+				return firewall.ActiveBackendDisabled
+			},
 		)
 
 		var err error
