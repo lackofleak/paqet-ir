@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"strings"
@@ -938,10 +939,17 @@ func (m *PoolManager) dialManagedSessionWithProbe(ctx context.Context, family st
 		m.cfg.Transport.EffectiveEngine() == irconfig.EngineV2 {
 		if sd, ok := m.dialer.(SubflowDialer); ok {
 			subPrimaryReq := req
-			if sess.StealthMode() != "" {
+			// Preserve "auto" for secondary subflows: each address family (IPv4 vs IPv6)
+			// faces independent DPI/SYN-drop conditions, so a clean IPv6 tls13_real primary
+			// must never bypass auto -> stateless_psk fallback on a SYN-dropped IPv4 subflow.
+			if m.cfg.Stealth.Mode == irconfig.StealthModeAuto {
+				subPrimaryReq.StealthMode = irconfig.StealthModeAuto
+			} else if sess.StealthMode() != "" {
 				subPrimaryReq.StealthMode = sess.StealthMode()
 			}
-			if sess.DesyncStrategy() != "" {
+			if m.cfg.Stealth.Desync.EffectiveStrategy() == irconfig.DesyncStrategyAuto {
+				subPrimaryReq.DesyncStrategy = irconfig.DesyncStrategyAuto
+			} else if sess.DesyncStrategy() != "" {
 				subPrimaryReq.DesyncStrategy = sess.DesyncStrategy()
 			}
 			m.mu.Lock()
@@ -1053,8 +1061,8 @@ func (m *PoolManager) attachConfiguredSubflows(ctx context.Context, sess *Stealt
 	}
 
 	subTimeout := m.dialTimeout
-	if subTimeout <= 0 || subTimeout > 5*time.Second {
-		subTimeout = 5 * time.Second
+	if subTimeout <= 0 || subTimeout > 10*time.Second {
+		subTimeout = 10 * time.Second
 	}
 	for _, subReq := range specs {
 		if ctx.Err() != nil || sess.IsClosed() || m.closed.Load() {
@@ -1063,10 +1071,22 @@ func (m *PoolManager) attachConfiguredSubflows(ctx context.Context, sess *Stealt
 		subCtx, cancel := context.WithTimeout(ctx, subTimeout)
 		subPC, err := sd.DialSubflow(subCtx, subReq)
 		if err != nil {
+			slog.Warn("secondary subflow dial failed",
+				"session", subReq.SessionID,
+				"family", subReq.Family,
+				"stealth_mode", subReq.StealthMode,
+				"err", err,
+			)
 			cancel()
 			continue
 		}
 		if _, err := sess.AttachSubflow(subCtx, subPC, subReq.RemoteAddr, subReq.Family); err != nil {
+			slog.Warn("secondary subflow attach failed",
+				"session", subReq.SessionID,
+				"family", subReq.Family,
+				"stealth_mode", subReq.StealthMode,
+				"err", err,
+			)
 			_ = subPC.Close()
 		}
 		cancel()

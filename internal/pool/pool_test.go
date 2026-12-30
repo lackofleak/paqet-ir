@@ -1275,3 +1275,83 @@ func TestStaleSilentSession_ZeroChatterProbeAndEvict(t *testing.T) {
 		t.Fatal("expected evicted stale session #1 to be closed")
 	}
 }
+
+type subflowCaptureDialer struct {
+	base     SessionDialer
+	subReqCh chan DialRequest
+}
+
+func (d *subflowCaptureDialer) DialSession(ctx context.Context, req DialRequest) (*StealthSession, error) {
+	return d.base.DialSession(ctx, req)
+}
+
+func (d *subflowCaptureDialer) DialSubflow(ctx context.Context, req DialRequest) (net.PacketConn, error) {
+	select {
+	case d.subReqCh <- req:
+	default:
+	}
+	return nil, errors.New("captured subflow request")
+}
+
+func TestSubflowAutoStealthPreservedAcrossFamilies(t *testing.T) {
+	psk := make([]byte, tls13.PSKLen)
+	_, _ = rand.Read(psk)
+	iranCfg, kharejCfg := newTestPairConfigs(t, "subflow-auto.example.test", psk)
+	iranCfg.Transport.Engine = irconfig.EngineV2
+	kharejCfg.Transport.Engine = irconfig.EngineV2
+	iranCfg.Stealth.Mode = irconfig.StealthModeAuto
+	iranCfg.Stealth.Desync.Strategy = irconfig.DesyncStrategyAuto
+	iranCfg.Network.Mode = irconfig.ModeDual
+	iranCfg.Network.PreferIPv6 = irconfig.BoolPtr(true)
+	iranCfg.Network.Multipath.Enabled = true
+	iranCfg.Network.Multipath.Mode = irconfig.MultipathModeAuto
+	iranCfg.Network.Multipath.BondDualStack = true
+	iranCfg.Pool.Sessions = 1
+
+	_, _, baseDialer, _, _ := startTestServerAndDialer(t, iranCfg, kharejCfg, ServerOptions{})
+	capDialer := &subflowCaptureDialer{
+		base:     baseDialer,
+		subReqCh: make(chan DialRequest, 4),
+	}
+
+	pm, err := NewPoolManager(iranCfg, PoolManagerOptions{
+		Dialer: capDialer,
+	})
+	if err != nil {
+		t.Fatalf("NewPoolManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := pm.Start(ctx); err != nil {
+		t.Fatalf("pm.Start: %v", err)
+	}
+	defer pm.Close()
+
+	// Dial primary IPv6 session (resolves to tls13_real on clean IPv6).
+	ms, err := pm.dialManagedSession(ctx, FamilyIPv6)
+	if err != nil {
+		t.Fatalf("dialManagedSession(ipv6): %v", err)
+	}
+	defer ms.sess.Close()
+
+	if got := ms.sess.StealthMode(); got != irconfig.StealthModeTLS13Real {
+		t.Fatalf("expected clean IPv6 primary to resolve to %q, got %q", irconfig.StealthModeTLS13Real, got)
+	}
+
+	// Secondary IPv4 subflow MUST still receive StealthMode="auto" and DesyncStrategy="auto"
+	// so SYN-dropped IPv4 can independently fall back to Zero-SYN stateless_psk!
+	select {
+	case subReq := <-capDialer.subReqCh:
+		if subReq.Family != FamilyIPv4 {
+			t.Fatalf("expected secondary subflow family %q, got %q", FamilyIPv4, subReq.Family)
+		}
+		if subReq.StealthMode != irconfig.StealthModeAuto {
+			t.Fatalf("expected secondary IPv4 subflow StealthMode %q, got %q", irconfig.StealthModeAuto, subReq.StealthMode)
+		}
+		if subReq.DesyncStrategy != irconfig.DesyncStrategyAuto {
+			t.Fatalf("expected secondary IPv4 subflow DesyncStrategy %q, got %q", irconfig.DesyncStrategyAuto, subReq.DesyncStrategy)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for secondary IPv4 DialSubflow request")
+	}
+}

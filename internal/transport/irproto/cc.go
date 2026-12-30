@@ -23,7 +23,7 @@ const (
 	bbrMinCwndPkts        = 16
 	bbrInitCwndMinBytes   = 128 * 1024
 	bbrInitCwndMaxBytes   = 1536 * 1024
-	bbrMaxPaceBurstMs     = 2 * time.Millisecond
+	bbrMaxPaceBurstMs     = 10 * time.Millisecond
 	bbrMaxSinglePaceWait  = 50 * time.Millisecond
 	bbrLossFloorThreshold = 0.10
 )
@@ -150,6 +150,25 @@ func newBBRController(cfg Config) *bbrController {
 		pacingRate:       initBps,
 		cwndBytes:        initCwnd,
 		floorActive:      isRescue,
+	}
+}
+
+// adjustForMultipath lowers an unmeasured Path 0 startup rate to the multipath initial
+// rate once a second active path actually attaches, avoiding startup FIFO bursts on
+// per-flow-shaped multi-path links while keeping single-path Path 0 uncapped at 68 Mbps.
+func (b *bbrController) adjustForMultipath(cfg Config) {
+	if b.btlBwBps > 0 || cfg.InitialRateMbps > 0 {
+		return
+	}
+	mp := newBBRController(cfg)
+	if mp.initRateBps < b.initRateBps {
+		b.initRateBps = mp.initRateBps
+		if b.pacingRate > mp.pacingRate {
+			b.pacingRate = mp.pacingRate
+		}
+		if b.cwndBytes > mp.cwndBytes {
+			b.cwndBytes = mp.cwndBytes
+		}
 	}
 }
 
@@ -479,7 +498,7 @@ func (b *bbrController) PaceDelay(now time.Time, wireBytes int) time.Duration {
 		return 0
 	}
 	wait := b.nextSendAt.Sub(now)
-	// Allow tiny bounded burst slack (<= 2ms) to absorb Go timer granularity without throttling.
+	// Allow bounded burst slack (<= 10ms) to absorb Linux VM timer wakeup jitter without starving upload throughput.
 	if wait <= bbrMaxPaceBurstMs {
 		return 0
 	}

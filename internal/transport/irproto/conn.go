@@ -141,11 +141,12 @@ type Conn struct {
 	maxPktSize   int
 
 	// Stream table & QoS scheduling state.
-	streams       map[uint64]*Stream
-	closedStreams map[uint64]struct{}
-	acceptCh      chan *Stream
-	drrOrder      []uint64
-	tier1RRIdx    int
+	streams           map[uint64]*Stream
+	closedStreams     map[uint64]uint64 // sid -> highest credited receive offset
+	closedStreamOrder []uint64          // FIFO eviction order for bounded closedStreams
+	acceptCh          chan *Stream
+	drrOrder          []uint64
+	tier1RRIdx        int
 
 	// Connection-level flow control.
 	connSendLimit     uint64
@@ -265,7 +266,12 @@ func newConn(pktConn net.PacketConn, remoteAddr net.Addr, isServer, ownRxLoop bo
 		firstStreamID = 2 // Server uses even stream IDs: 2, 4, 6...
 	}
 
-	primaryCC := newBBRController(cfg)
+	// Path 0 starts as the sole active path (active_paths == 1), so do not cap its
+	// initial pacing rate to defaultMultipathInitRateMbps; secondary paths still use
+	// the conservative multipath initial rate when attached.
+	primaryCfg := cfg
+	primaryCfg.MultipathMode = irconfig.MultipathModeOff
+	primaryCC := newBBRController(primaryCfg)
 	sessID := cfg.SessionID
 	if !isServer && sessID == 0 && len(cfg.PathAuthSecret) > 0 {
 		sessID = generateSessionID()
@@ -283,7 +289,7 @@ func newConn(pktConn net.PacketConn, remoteAddr net.Addr, isServer, ownRxLoop bo
 		nextStreamID:      firstStreamID,
 		maxPktSize:        cfg.MaxPacketSize,
 		streams:           make(map[uint64]*Stream),
-		closedStreams:     make(map[uint64]struct{}),
+		closedStreams:     make(map[uint64]uint64),
 		acceptCh:          make(chan *Stream, acceptQueueLen),
 		connSendLimit:     cfg.ConnRecvWin,
 		connRecvWindow:    cfg.ConnRecvWin,
@@ -525,19 +531,41 @@ func (c *Conn) onStreamBytesWritten(n uint64) {
 	c.wakeTX()
 }
 
-func (c *Conn) onStreamBytesRead(n uint64, streamID uint64, sendStreamWin bool, newStreamMax uint64) {
-	c.appBytesRx.Add(n)
+func (c *Conn) creditConnBytesReadLocked(delta uint64) bool {
+	if delta == 0 {
+		return false
+	}
+	c.connBytesRead += delta
+	if c.connBytesRead+c.connRecvWindow >= c.connMaxRecvAdvert+c.connRecvWindow/4 {
+		c.connMaxRecvAdvert = c.connBytesRead + c.connRecvWindow
+		c.pendingMaxData = true
+		c.pendingMaxDataVal = c.connMaxRecvAdvert
+		return true
+	}
+	return false
+}
+
+func (c *Conn) creditConnBytesRead(delta uint64) {
+	if delta == 0 {
+		return
+	}
 	c.mu.Lock()
-	c.connBytesRead += n
+	wake := c.creditConnBytesReadLocked(delta)
+	c.mu.Unlock()
+	if wake {
+		c.wakeTX()
+	}
+}
+
+func (c *Conn) onStreamBytesRead(appBytes, creditDelta uint64, streamID uint64, sendStreamWin bool, newStreamMax uint64) {
+	c.appBytesRx.Add(appBytes)
+	c.mu.Lock()
 	wake := false
 	if sendStreamWin {
 		c.pendingStreamWins = append(c.pendingStreamWins, pendingStreamWin{streamID: streamID, maxData: newStreamMax})
 		wake = true
 	}
-	if c.connBytesRead+c.connRecvWindow >= c.connMaxRecvAdvert+c.connRecvWindow/4 {
-		c.connMaxRecvAdvert = c.connBytesRead + c.connRecvWindow
-		c.pendingMaxData = true
-		c.pendingMaxDataVal = c.connMaxRecvAdvert
+	if c.creditConnBytesReadLocked(creditDelta) {
 		wake = true
 	}
 	c.mu.Unlock()
@@ -553,24 +581,63 @@ func (c *Conn) queueStreamReset(streamID uint64) {
 	c.wakeTX()
 }
 
-func (c *Conn) removeStreamLocked(sid uint64) {
-	delete(c.streams, sid)
-	c.closedStreams[sid] = struct{}{}
-	if len(c.closedStreams) > 4096 {
-		clear(c.closedStreams)
+func (c *Conn) recordClosedStreamLocked(sid uint64, highWater uint64) {
+	if prev, exists := c.closedStreams[sid]; exists {
+		if highWater > prev {
+			c.closedStreams[sid] = highWater
+		}
+		return
 	}
+	c.closedStreams[sid] = highWater
+	c.closedStreamOrder = append(c.closedStreamOrder, sid)
+	if len(c.closedStreams) > 4096 {
+		evict := len(c.closedStreamOrder) / 2
+		for _, oldSID := range c.closedStreamOrder[:evict] {
+			delete(c.closedStreams, oldSID)
+		}
+		c.closedStreamOrder = append(c.closedStreamOrder[:0], c.closedStreamOrder[evict:]...)
+	}
+}
+
+func (c *Conn) removeStreamLocked(sid uint64) bool {
+	var creditDelta uint64
+	var highWater uint64
+	if st := c.streams[sid]; st != nil {
+		st.mu.Lock()
+		st.rxClosed = true
+		if st.rxHighestOffset > st.rxCredited {
+			creditDelta = st.rxHighestOffset - st.rxCredited
+			st.rxCredited = st.rxHighestOffset
+		}
+		highWater = st.rxHighestOffset
+		st.mu.Unlock()
+	}
+	delete(c.streams, sid)
+	c.recordClosedStreamLocked(sid, highWater)
 	for i, id := range c.drrOrder {
 		if id == sid {
 			c.drrOrder = append(c.drrOrder[:i], c.drrOrder[i+1:]...)
 			break
 		}
 	}
+	return c.creditConnBytesReadLocked(creditDelta)
 }
 
-func (c *Conn) maybeRemoveStream(st *Stream) {
+func (c *Conn) removeStreamWithCredit(sid, creditDelta, highWater uint64, needReset bool) {
 	c.mu.Lock()
-	c.removeStreamLocked(st.id)
+	wake := c.creditConnBytesReadLocked(creditDelta)
+	if c.removeStreamLocked(sid) {
+		wake = true
+	}
+	c.recordClosedStreamLocked(sid, highWater)
+	if needReset {
+		c.pendingResets = append(c.pendingResets, sid)
+		wake = true
+	}
 	c.mu.Unlock()
+	if wake {
+		c.wakeTX()
+	}
 }
 
 func (c *Conn) rxLoop() {
@@ -1005,10 +1072,25 @@ func (c *Conn) processFramesLocked(body []byte, now time.Time) (shouldWake bool,
 			if acceptDropped {
 				allAccepted = false
 			} else if st != nil {
-				if !st.onReceiveData(streamOff, data, fin) {
+				accepted, creditDelta := st.onReceiveData(streamOff, data, fin)
+				if !accepted {
 					allAccepted = false
-				} else if fin {
-					c.ackImmediate = true
+				} else {
+					if creditDelta > 0 && c.creditConnBytesReadLocked(creditDelta) {
+						shouldWake = true
+					}
+					if fin {
+						c.ackImmediate = true
+					}
+				}
+			} else if sid != 0 && len(data) > 0 {
+				highWater := c.closedStreams[sid]
+				end := streamOff + uint64(len(data))
+				if end > highWater {
+					if c.creditConnBytesReadLocked(end - highWater) {
+						shouldWake = true
+					}
+					c.recordClosedStreamLocked(sid, end)
 				}
 			}
 
@@ -1062,7 +1144,9 @@ func (c *Conn) processFramesLocked(body []byte, now time.Time) (shouldWake bool,
 			}
 			off += n2
 			if st := c.streams[sid]; st != nil {
-				st.onPeerReset()
+				if creditDelta := st.onPeerReset(); creditDelta > 0 && c.creditConnBytesReadLocked(creditDelta) {
+					shouldWake = true
+				}
 			}
 
 		case ft == frameTypeFECParity:

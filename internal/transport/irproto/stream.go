@@ -131,17 +131,20 @@ type Stream struct {
 	drrDeficit      int
 
 	// Receive side state (out-of-order interval-coalesced reassembly -> O(1) readRing).
-	readRing      byteRing
-	readOff       uint64 // Next contiguous stream offset to deliver to Read()
-	reasmOff      uint64 // Highest contiguous offset assembled into readRing
-	oooChunks     []rxChunk
-	oooBytes      uint64 // Exact total bytes currently buffered across coalesced oooChunks
-	finReceived   bool
-	finOff        uint64
-	recvWindow    uint64
-	maxRecvAdvert uint64
-	resetReceived bool
-	closed        bool
+	readRing        byteRing
+	readOff         uint64 // Next contiguous stream offset to deliver to Read()
+	reasmOff        uint64 // Highest contiguous offset assembled into readRing
+	rxHighestOffset uint64 // Highest received stream byte offset ever accepted (including OOO)
+	rxCredited      uint64 // Highest offset already credited to Conn.connBytesRead
+	oooChunks       []rxChunk
+	oooBytes        uint64 // Exact total bytes currently buffered across coalesced oooChunks
+	finReceived     bool
+	finOff          uint64
+	recvWindow      uint64
+	maxRecvAdvert   uint64
+	resetReceived   bool
+	rxClosed        bool
+	closed          bool
 
 	// Deadlines & wakeups.
 	readDeadline  time.Time
@@ -287,30 +290,40 @@ func (s *Stream) popSendFrameLocked(maxBytes int, connAvail uint64, now time.Tim
 
 // onReceiveData inserts an incoming (possibly out-of-order) stream frame into the
 // reassembly buffer and wakes blocked Readers.
-// Returns true if the frame was accepted (buffered, delivered, already duplicate, or
-// stream closed/reset), or false if dropped due to receive-window/buffer pressure
-// (in which case the caller MUST NOT ACK the containing packet).
-func (s *Stream) onReceiveData(offset uint64, data []byte, fin bool) bool {
+// Returns (accepted, creditDelta): accepted is true if the frame was accepted (buffered,
+// delivered, already duplicate, or stream closed/reset), or false if dropped due to
+// receive-window/buffer pressure (in which case the caller MUST NOT ACK the containing packet).
+// creditDelta is non-zero when the stream's read side is already closed/reset and newly
+// arriving late bytes must be immediately credited to Conn.connBytesRead.
+func (s *Stream) onReceiveData(offset uint64, data []byte, fin bool) (bool, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.closed || s.resetReceived {
-		return true
+	end := offset + uint64(len(data))
+	if s.closed || s.rxClosed || s.resetReceived {
+		var creditDelta uint64
+		if end > s.rxHighestOffset {
+			s.rxHighestOffset = end
+		}
+		if s.rxHighestOffset > s.rxCredited {
+			creditDelta = s.rxHighestOffset - s.rxCredited
+			s.rxCredited = s.rxHighestOffset
+		}
+		return true, creditDelta
 	}
 
-	end := offset + uint64(len(data))
 	if end <= s.reasmOff {
 		if fin {
 			s.finReceived = true
 			s.finOff = end
 			s.signalRead()
 		}
-		return true
+		return true, 0
 	}
 
 	// Enforce advertised stream receive window strictly before accepting payload or FIN.
 	if end > s.maxRecvAdvert {
-		return false
+		return false, 0
 	}
 
 	if len(data) > 0 {
@@ -325,8 +338,11 @@ func (s *Stream) onReceiveData(offset uint64, data []byte, fin bool) bool {
 			s.drainOOOChunksLocked()
 		} else {
 			if !s.insertOOOChunkLocked(offset, data) {
-				return false
+				return false, 0
 			}
+		}
+		if end > s.rxHighestOffset {
+			s.rxHighestOffset = end
 		}
 	}
 
@@ -336,7 +352,7 @@ func (s *Stream) onReceiveData(offset uint64, data []byte, fin bool) bool {
 	}
 
 	s.signalRead()
-	return true
+	return true, 0
 }
 
 // insertOOOChunkLocked inserts [offset, offset+len(data)) into s.oooChunks while
@@ -504,12 +520,22 @@ func (s *Stream) onPeerMaxStreamData(newLimit uint64) {
 	s.mu.Unlock()
 }
 
-func (s *Stream) onPeerReset() {
+func (s *Stream) onPeerReset() uint64 {
 	s.mu.Lock()
 	s.resetReceived = true
+	s.rxClosed = true
+	s.readRing.Reset()
+	s.oooChunks = nil
+	s.oooBytes = 0
+	var creditDelta uint64
+	if s.rxHighestOffset > s.rxCredited {
+		creditDelta = s.rxHighestOffset - s.rxCredited
+		s.rxCredited = s.rxHighestOffset
+	}
 	s.signalRead()
 	s.signalWrite()
 	s.mu.Unlock()
+	return creditDelta
 }
 
 func (s *Stream) onConnClosed() {
@@ -531,16 +557,22 @@ func (s *Stream) Read(p []byte) (int, error) {
 			n := s.readRing.Read(p)
 			s.readOff += uint64(n)
 
+			var creditDelta uint64
+			if s.readOff > s.rxCredited {
+				creditDelta = s.readOff - s.rxCredited
+				s.rxCredited = s.readOff
+			}
+
 			var sendWinUpdate bool
 			var nextAdvert uint64
-			if s.readOff+s.recvWindow >= s.maxRecvAdvert+s.recvWindow/4 {
+			if !s.rxClosed && !s.closed && s.readOff+s.recvWindow >= s.maxRecvAdvert+s.recvWindow/4 {
 				s.maxRecvAdvert = s.readOff + s.recvWindow
 				nextAdvert = s.maxRecvAdvert
 				sendWinUpdate = true
 			}
 			s.mu.Unlock()
 
-			s.conn.onStreamBytesRead(uint64(n), s.id, sendWinUpdate, nextAdvert)
+			s.conn.onStreamBytesRead(uint64(n), creditDelta, s.id, sendWinUpdate, nextAdvert)
 			return n, nil
 		}
 
@@ -552,7 +584,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 			s.mu.Unlock()
 			return 0, ErrStreamReset
 		}
-		if s.closed {
+		if s.closed || s.rxClosed {
 			s.mu.Unlock()
 			return 0, net.ErrClosed
 		}
@@ -684,6 +716,37 @@ func (s *Stream) CloseWrite() error {
 	return nil
 }
 
+// CloseRead closes the read side of the stream, immediately crediting any buffered/unread
+// bytes back to the connection-level flow-control window and signaling RESET_STREAM if the
+// peer has not yet finished sending.
+func (s *Stream) CloseRead() error {
+	s.mu.Lock()
+	if s.rxClosed || s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	needReset := !s.finReceived && !s.resetReceived
+	s.rxClosed = true
+	s.readRing.Reset()
+	s.oooChunks = nil
+	s.oooBytes = 0
+	var creditDelta uint64
+	if s.rxHighestOffset > s.rxCredited {
+		creditDelta = s.rxHighestOffset - s.rxCredited
+		s.rxCredited = s.rxHighestOffset
+	}
+	s.signalRead()
+	s.mu.Unlock()
+
+	if creditDelta > 0 {
+		s.conn.creditConnBytesRead(creditDelta)
+	}
+	if needReset {
+		s.conn.queueStreamReset(s.id)
+	}
+	return nil
+}
+
 // Close closes both directions of the stream, ensuring any already-buffered write bytes
 // and FIN are still flushed to the peer before the stream is removed from the TX scheduler.
 func (s *Stream) Close() error {
@@ -692,24 +755,35 @@ func (s *Stream) Close() error {
 		s.mu.Unlock()
 		return nil
 	}
-	needReset := !s.finReceived && !s.resetReceived
+	needReset := !s.finReceived && !s.resetReceived && !s.rxClosed
 	s.closed = true
+	s.rxClosed = true
 	s.writeClosed = true
 	s.readRing.Reset()
 	s.oooChunks = nil
 	s.oooBytes = 0
+	var creditDelta uint64
+	if s.rxHighestOffset > s.rxCredited {
+		creditDelta = s.rxHighestOffset - s.rxCredited
+		s.rxCredited = s.rxHighestOffset
+	}
+	highWater := s.rxHighestOffset
 	canRemoveNow := s.sendRing.Len() == 0 && s.finEmitted
 	s.signalRead()
 	s.signalWrite()
 	s.mu.Unlock()
 
-	if needReset {
-		s.conn.queueStreamReset(s.id)
-	} else {
-		s.conn.wakeTX()
-	}
 	if canRemoveNow {
-		s.conn.maybeRemoveStream(s)
+		s.conn.removeStreamWithCredit(s.id, creditDelta, highWater, needReset)
+	} else {
+		if creditDelta > 0 {
+			s.conn.creditConnBytesRead(creditDelta)
+		}
+		if needReset {
+			s.conn.queueStreamReset(s.id)
+		} else {
+			s.conn.wakeTX()
+		}
 	}
 	return nil
 }

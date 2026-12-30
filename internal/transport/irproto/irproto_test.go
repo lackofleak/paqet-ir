@@ -1004,3 +1004,173 @@ func TestBlackholePTOAutoClose_PreservesZeroIdleChatter(t *testing.T) {
 		t.Fatal("expected stream Read to return error after Conn auto-close")
 	}
 }
+
+func TestConnFlowControl_NoDeadlockOnClosedAndLateStreams(t *testing.T) {
+	// Small connection receive window so >4x ConnRecvWin of aborted/unread/late bytes
+	// would immediately deadlock connSendLimit if any unread or late byte leaked.
+	const (
+		connWin   = 256 * 1024 // 256 KiB
+		streamWin = 128 * 1024 // 128 KiB
+		numAborts = 16
+		chunkSize = 64 * 1024 // 16 * 64 KiB = 1 MiB (4x ConnRecvWin)
+	)
+
+	cPC, sPC := newSimPacketPair(20*time.Millisecond, 0, 0, 0.0)
+	defer cPC.Close()
+	defer sPC.Close()
+
+	cfg := Config{
+		Profile:       irconfig.ProfileBalanced,
+		PacingEnabled: true,
+		StreamRecvWin: streamWin,
+		ConnRecvWin:   connWin,
+	}
+
+	ln, err := Listen(sPC, cfg)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+
+	cli, err := Dial(cPC, sPC.LocalAddr(), cfg)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer cli.Close()
+
+	payload := make([]byte, chunkSize)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+
+	// Server accepts streams:
+	// - First numAborts streams: blast 64 KiB immediately (client aborts mid-stream / unread / CloseRead).
+	// - Final verification stream: echo back 512 KiB (>2x ConnRecvWin) to prove zero deadlock.
+	srvDone := make(chan error, 1)
+	clientDone := make(chan struct{})
+	defer close(clientDone)
+	go func() {
+		srvConn, err := ln.Accept()
+		if err != nil {
+			srvDone <- err
+			return
+		}
+		defer srvConn.Close()
+
+		for i := 0; i < numAborts; i++ {
+			st, err := srvConn.AcceptStream()
+			if err != nil {
+				srvDone <- err
+				return
+			}
+			// Read 1-byte trigger, then blast 64 KiB in background while client aborts.
+			var trig [1]byte
+			_, _ = io.ReadFull(st, trig[:])
+			go func(s *Stream) {
+				defer s.Close()
+				_, _ = s.Write(payload)
+				_ = s.CloseWrite()
+			}(st)
+		}
+
+		// Final healthy stream after all aborted/unread/late traffic.
+		verifySt, err := srvConn.AcceptStream()
+		if err != nil {
+			srvDone <- err
+			return
+		}
+		defer verifySt.Close()
+		var trig [1]byte
+		if _, err := io.ReadFull(verifySt, trig[:]); err != nil {
+			srvDone <- err
+			return
+		}
+		for i := 0; i < 8; i++ { // 8 * 64 KiB = 512 KiB (> 2x ConnRecvWin)
+			if _, err := verifySt.Write(payload); err != nil {
+				srvDone <- err
+				return
+			}
+		}
+		if err := verifySt.CloseWrite(); err != nil {
+			srvDone <- err
+			return
+		}
+		srvDone <- nil
+		<-clientDone
+	}()
+
+	// Trigger numAborts aborted streams mixing unread Close(), partial-read Close(), and CloseRead().
+	for i := 0; i < numAborts; i++ {
+		st, err := cli.OpenStream()
+		if err != nil {
+			t.Fatalf("OpenStream[%d]: %v", i, err)
+		}
+		if _, err := st.Write([]byte{'G'}); err != nil {
+			t.Fatalf("Write trigger[%d]: %v", i, err)
+		}
+		_ = st.CloseWrite()
+
+		switch i % 3 {
+		case 0:
+			// Read 1 KiB then immediately Close(), leaving remaining buffered + in-flight late bytes.
+			var partial [1024]byte
+			_ = st.SetReadDeadline(time.Now().Add(3 * time.Second))
+			if _, err := io.ReadFull(st, partial[:]); err != nil {
+				t.Fatalf("partial Read[%d]: %v", i, err)
+			}
+			_ = st.Close()
+		case 1:
+			// CloseRead() without reading any bytes once data starts arriving, then Close().
+			time.Sleep(15 * time.Millisecond)
+			_ = st.CloseRead()
+			_ = st.Close()
+		default:
+			// Wait briefly for server frames to buffer unread in readRing/oooChunks, then Close().
+			time.Sleep(25 * time.Millisecond)
+			_ = st.Close()
+		}
+	}
+
+	// Verify subsequent stream transfers >2x ConnRecvWin cleanly without deadlocking.
+	verifySt, err := cli.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream verify: %v", err)
+	}
+	defer verifySt.Close()
+	if _, err := verifySt.Write([]byte{'V'}); err != nil {
+		t.Fatalf("Write verify trigger: %v", err)
+	}
+	_ = verifySt.CloseWrite()
+	_ = verifySt.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+	got, err := io.ReadAll(verifySt)
+	if err != nil {
+		t.Fatalf("subsequent stream deadlocked or failed after aborted/late streams: %v (read %d bytes)", err, len(got))
+	}
+	wantBytes := 8 * chunkSize
+	if len(got) != wantBytes {
+		t.Fatalf("verify stream byte count mismatch: got %d, want %d", len(got), wantBytes)
+	}
+
+	select {
+	case err := <-srvDone:
+		if err != nil {
+			t.Fatalf("server error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for server goroutine")
+	}
+
+	// Also verify Path 0 initial pacing rate is not capped to defaultMultipathInitRateMbps when active_paths == 1.
+	mpC, mpS := newSimPacketPair(10*time.Millisecond, 0, 0, 0)
+	defer mpC.Close()
+	defer mpS.Close()
+	mpConn := newConn(mpC, mpS.LocalAddr(), false, false, Config{
+		Profile:       irconfig.ProfileBalanced,
+		PacingEnabled: true,
+		MultipathMode: irconfig.MultipathModeAuto,
+	}, nil)
+	if gotMbps := bpsToMbps(mpConn.cc.pacingRate); gotMbps < defaultInitRateMbps-0.1 {
+		t.Fatalf("Path 0 initial pacing rate capped while active_paths==1: got %.1f Mbps, want %.1f Mbps", gotMbps, defaultInitRateMbps)
+	}
+}

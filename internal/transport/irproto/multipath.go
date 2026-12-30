@@ -359,6 +359,9 @@ func (c *Conn) AttachPath(ctx context.Context, pktConn net.PacketConn, remoteAdd
 			if c.cfg.MultipathMode == "" || c.cfg.MultipathMode == irconfig.MultipathModeOff {
 				c.cfg.MultipathMode = irconfig.MultipathModeAuto
 			}
+			if c.paths[0] != nil && c.paths[0].cc != nil {
+				c.paths[0].cc.adjustForMultipath(c.cfg)
+			}
 			c.mu.Unlock()
 			c.wakeTX()
 			return pathID, nil
@@ -453,6 +456,9 @@ func (c *Conn) registerServerPath(pathID uint8, remoteAddr net.Addr) *pathState 
 	c.paths[pathID] = ps
 	if c.cfg.MultipathMode == "" || c.cfg.MultipathMode == irconfig.MultipathModeOff {
 		c.cfg.MultipathMode = irconfig.MultipathModeAuto
+	}
+	if c.paths[0] != nil && c.paths[0].cc != nil {
+		c.paths[0].cc.adjustForMultipath(c.cfg)
 	}
 	return ps
 }

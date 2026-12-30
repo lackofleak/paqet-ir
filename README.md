@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F25C19?style=flat-square" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27+" />
   <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20eBPF%20TCX%20%7C%20nftables-22C55E?style=flat-square&logo=linux&logoColor=white" alt="Platform: Linux | eBPF TCX | nftables" />
-  <a href="https://github.com/lackofleak/paqet-ir/releases/latest"><img src="https://img.shields.io/badge/Release-v2.1.1-161B22?style=flat-square&labelColor=F25C19" alt="Release: v2.1.1" /></a>
+  <a href="https://github.com/lackofleak/paqet-ir/releases/latest"><img src="https://img.shields.io/badge/Release-v2.1.2-161B22?style=flat-square&labelColor=F25C19" alt="Release: v2.1.2" /></a>
 </p>
 
 <p align="center">
@@ -103,7 +103,7 @@ Run on your **Foreign** server (and on your **Iran** server if GitHub is reachab
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lackofleak/paqet-ir/main/scripts/install.sh -o install.sh
-sudo bash install.sh --from-release lackofleak/paqet-ir --version v2.1.1
+sudo bash install.sh --from-release lackofleak/paqet-ir --version v2.1.2
 ```
 
 This verifies the `SHA-256` checksum, installs the standalone pure-Go static binary at `/usr/local/bin/paqet-ir` (**zero `libpcap` dependency**), and registers the hardened `paqet-ir@.service` systemd unit (with `CAP_NET_RAW CAP_NET_ADMIN CAP_BPF CAP_PERFMON`).
@@ -111,7 +111,7 @@ This verifies the `SHA-256` checksum, installs the standalone pure-Go static bin
 <details>
 <summary><strong>GitHub blocked on your Iran server?</strong> Install offline in 30 seconds</summary>
 
-Download `paqet-ir-linux-amd64`, `paqet-ir-linux-amd64.sha256`, and `install.sh` from the [v2.1.1 Release](https://github.com/lackofleak/paqet-ir/releases/tag/v2.1.1) on your Foreign server, copy them to your Iran server via `scp`, then run:
+Download `paqet-ir-linux-amd64`, `paqet-ir-linux-amd64.sha256`, and `install.sh` from the [v2.1.2 Release](https://github.com/lackofleak/paqet-ir/releases/tag/v2.1.2) on your Foreign server, copy them to your Iran server via `scp`, then run:
 
 ```bash
 cd /tmp
