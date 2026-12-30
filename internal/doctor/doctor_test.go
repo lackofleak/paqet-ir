@@ -707,6 +707,99 @@ func TestCheckPortConflicts(t *testing.T) {
 			t.Fatalf("unexpected udp6 sockets: %+v", socks6)
 		}
 	})
+
+	t.Run("running_paqet_ir_self_binding_pass", func(t *testing.T) {
+		cfg := newValidIranConfig()
+		sys := newHealthyFakeSys(now)
+		sys.sockets = []ListeningSocket{
+			{Protocol: "tcp", Addr: netip.MustParseAddrPort("127.0.0.1:18001"), PID: 4242, Process: "paqet-ir"},
+			{Protocol: "tcp", Addr: netip.MustParseAddrPort("127.0.0.1:19101"), PID: 4242, Process: "paqet-ir"},
+		}
+		rep, err := Run(context.Background(), cfg, Options{Sys: sys, Firewall: &fakeFirewallVerifier{applied: true}})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		c := findCheck(t, rep, checkNamePortConflict)
+		if c.Status != StatusPass {
+			t.Fatalf("expected PASS when ports are bound by running paqet-ir, got %+v", c)
+		}
+		if !strings.Contains(c.Details, "127.0.0.1:18001 bound by running paqet-ir (pid=4242)") ||
+			!strings.Contains(c.Details, "127.0.0.1:19101 bound by running paqet-ir (pid=4242)") {
+			t.Fatalf("expected self-binding PID details, got %q", c.Details)
+		}
+	})
+
+	t.Run("kharej_tunnel_port_running_paqet_ir_pass", func(t *testing.T) {
+		certFile, keyFile, _ := makeSelfSignedCertFiles(t, []string{"exit.example.test"}, now.Add(-time.Hour), now.Add(30*24*time.Hour))
+		cfg := newValidKharejConfig(certFile, keyFile)
+		sys := newHealthyFakeSys(now)
+		sys.sockets = []ListeningSocket{
+			{Protocol: "tcp", Addr: netip.MustParseAddrPort("[::]:9443"), PID: 7777, Process: "paqet-ir"},
+			{Protocol: "tcp", Addr: netip.MustParseAddrPort("127.0.0.1:19102"), PID: 7777, Process: "paqet-ir"},
+		}
+		rep, err := Run(context.Background(), cfg, Options{Sys: sys, Firewall: &fakeFirewallVerifier{applied: true}})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		c := findCheck(t, rep, checkNamePortConflict)
+		if c.Status != StatusPass {
+			t.Fatalf("expected PASS when Kharej tunnel_port and status.listen are bound by running paqet-ir, got %+v", c)
+		}
+		if !strings.Contains(c.Details, "[::]:9443 bound by running paqet-ir (pid=7777)") {
+			t.Fatalf("expected tunnel_port self-binding detail, got %q", c.Details)
+		}
+	})
+
+	t.Run("third_party_process_port_conflict_fail", func(t *testing.T) {
+		cfg := newValidIranConfig()
+		sys := newHealthyFakeSys(now)
+		sys.sockets = []ListeningSocket{
+			{Protocol: "tcp", Addr: netip.MustParseAddrPort("127.0.0.1:18001"), PID: 9001, Process: "xray"},
+		}
+		rep, err := Run(context.Background(), cfg, Options{Sys: sys, Firewall: &fakeFirewallVerifier{applied: true}})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		c := findCheck(t, rep, checkNamePortConflict)
+		if c.Status != StatusFail || !strings.Contains(c.Summary, "127.0.0.1:18001") || !strings.Contains(c.Summary, "process=xray pid=9001") {
+			t.Fatalf("expected FAIL with third-party process owner details, got %+v", c)
+		}
+	})
+
+	t.Run("resolveSocketOwners_procfs", func(t *testing.T) {
+		procRoot := t.TempDir()
+		pidDir := filepath.Join(procRoot, "12345")
+		fdDir := filepath.Join(pidDir, "fd")
+		if err := os.MkdirAll(fdDir, 0o755); err != nil {
+			t.Fatalf("mkdir fdDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte("paqet-ir\n"), 0o600); err != nil {
+			t.Fatalf("write comm: %v", err)
+		}
+		if err := os.Symlink("socket:[987654]", filepath.Join(fdDir, "7")); err != nil {
+			t.Fatalf("symlink socket inode: %v", err)
+		}
+
+		pidDir2 := filepath.Join(procRoot, "54321")
+		fdDir2 := filepath.Join(pidDir2, "fd")
+		if err := os.MkdirAll(fdDir2, 0o755); err != nil {
+			t.Fatalf("mkdir fdDir2: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir2, "cmdline"), []byte("/usr/local/bin/paqet-ir\x00run\x00-c\x00/etc/paqet-ir/node.yaml\x00"), 0o600); err != nil {
+			t.Fatalf("write cmdline: %v", err)
+		}
+		if err := os.Symlink("socket:[111222]", filepath.Join(fdDir2, "8")); err != nil {
+			t.Fatalf("symlink socket inode 2: %v", err)
+		}
+
+		owners := resolveSocketOwners(procRoot, map[uint64]struct{}{987654: {}, 111222: {}})
+		if ow, ok := owners[987654]; !ok || ow.pid != 12345 || ow.process != "paqet-ir" {
+			t.Fatalf("unexpected owner for inode 987654: ok=%v ow=%+v", ok, ow)
+		}
+		if ow, ok := owners[111222]; !ok || ow.pid != 54321 || ow.process != "paqet-ir" {
+			t.Fatalf("unexpected owner for inode 111222: ok=%v ow=%+v", ok, ow)
+		}
+	})
 }
 
 func TestCheckFirewall(t *testing.T) {

@@ -909,3 +909,98 @@ func TestBBR_FlowControlStallDoesNotPoisonBtlBw(t *testing.T) {
 		t.Fatal("expected bbrController.IsAppLimited()==true after flow-control-blocked send")
 	}
 }
+
+func TestBlackholePTOAutoClose_PreservesZeroIdleChatter(t *testing.T) {
+	// Part 1: Idle connection must NEVER auto-close and must emit strictly 0 packets.
+	idleC, idleS := newSimPacketPair(10*time.Millisecond, 0, 0, 0)
+	defer idleC.Close()
+	defer idleS.Close()
+
+	idleConn, err := Dial(idleC, idleS.LocalAddr(), Config{
+		Profile:       irconfig.ProfileBalanced,
+		PacingEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("Dial idle: %v", err)
+	}
+	defer idleConn.Close()
+
+	time.Sleep(120 * time.Millisecond)
+	if idleConn.IsClosed() {
+		t.Fatal("idle Conn unexpectedly auto-closed")
+	}
+	if got := idleC.txPackets.Load(); got != 0 {
+		t.Fatalf("Zero-Idle-Chatter violated on idle Conn: sent %d packets", got)
+	}
+
+	// Part 2: Blackholed connection with active in-flight ACK-eliciting data must
+	// auto-close cleanly after consecutive PTOs (>= 5 PTOs & >= 5s with no peer RX).
+	cPC, sPC := newSimPacketPair(10*time.Millisecond, 0, 0, 1.0) // 100% blackhole
+	defer cPC.Close()
+	defer sPC.Close()
+
+	// Use a controllable virtual clock to trigger PTO backoff deterministically and fast.
+	var clkMu sync.Mutex
+	curTime := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		clkMu.Lock()
+		curTime = curTime.Add(d)
+		clkMu.Unlock()
+	}
+
+	cli, err := Dial(cPC, sPC.LocalAddr(), Config{
+		Profile:       irconfig.ProfileBalanced,
+		PacingEnabled: true,
+		Now:           nowFn,
+	})
+	if err != nil {
+		t.Fatalf("Dial blackhole: %v", err)
+	}
+	defer cli.Close()
+
+	st, err := cli.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	if _, err := st.Write([]byte("ping-into-blackhole")); err != nil {
+		t.Fatalf("stream Write: %v", err)
+	}
+
+	// Wait for initial packet to be sent and tracked in flight.
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if cPC.txPackets.Load() >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if cPC.txPackets.Load() == 0 {
+		t.Fatal("expected initial packet to be transmitted")
+	}
+
+	// Step virtual time across 6 PTO intervals (> 5s total) and wake txLoop each step.
+	for i := 0; i < 8 && !cli.IsClosed(); i++ {
+		advance(2100 * time.Millisecond)
+		cli.wakeTX()
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	closeDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(closeDeadline) && !cli.IsClosed() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !cli.IsClosed() {
+		t.Fatal("expected blackholed Conn with in-flight data to auto-close after consecutive PTOs")
+	}
+
+	// Stream Read must unblock with an error rather than hanging.
+	var buf [16]byte
+	if _, err := st.Read(buf[:]); err == nil {
+		t.Fatal("expected stream Read to return error after Conn auto-close")
+	}
+}

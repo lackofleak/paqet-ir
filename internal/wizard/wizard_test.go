@@ -456,6 +456,7 @@ func TestNumberedSelectionBarePortsAndAdvancedV2Pairing(t *testing.T) {
 		kCfg.Transport.Profile != irconfig.ProfileThroughput ||
 		!kCfg.Network.Multipath.Enabled ||
 		kCfg.Network.Multipath.Mode != irconfig.MultipathModeStripe ||
+		!kCfg.Network.Multipath.BondDualStack ||
 		kCfg.Stealth.Cipher != irconfig.CipherChaCha20Poly1305 ||
 		kCfg.Firewall.Backend != irconfig.FirewallBackendEBPF {
 		t.Fatalf("unexpected Kharej advanced config: %+v", kCfg)

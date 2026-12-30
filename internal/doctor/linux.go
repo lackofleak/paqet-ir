@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -294,7 +295,105 @@ func (l *linuxSystemInspector) ListeningSockets() ([]ListeningSocket, error) {
 	if readCount == 0 && lastErr != nil {
 		return nil, lastErr
 	}
+	wantInodes := make(map[uint64]struct{}, len(all))
+	for _, s := range all {
+		if s.Inode > 0 {
+			wantInodes[s.Inode] = struct{}{}
+		}
+	}
+	if len(wantInodes) > 0 {
+		owners := resolveSocketOwners("/proc", wantInodes)
+		for i := range all {
+			if ow, ok := owners[all[i].Inode]; ok {
+				all[i].PID = ow.pid
+				all[i].Process = ow.process
+			}
+		}
+	}
 	return all, nil
+}
+
+type socketOwner struct {
+	pid     int
+	process string
+}
+
+// resolveSocketOwners maps Linux procfs socket inodes to owning (pid, process name)
+// in pure Go by scanning /proc/<pid>/fd/* symlinks (best-effort; unreadable PIDs skipped).
+func resolveSocketOwners(procRoot string, wantInodes map[uint64]struct{}) map[uint64]socketOwner {
+	owners := make(map[uint64]socketOwner, len(wantInodes))
+	if len(wantInodes) == 0 {
+		return owners
+	}
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return owners
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		pid, err := strconv.Atoi(name)
+		if err != nil || pid <= 0 {
+			continue
+		}
+		fdDir := filepath.Join(procRoot, name, "fd")
+		fds, err := os.ReadDir(fdDir)
+		if err != nil {
+			continue
+		}
+		var procName string
+		var procLoaded bool
+		for _, fd := range fds {
+			target, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+			if err != nil {
+				continue
+			}
+			if !strings.HasPrefix(target, "socket:[") || !strings.HasSuffix(target, "]") {
+				continue
+			}
+			inodeStr := target[len("socket:[") : len(target)-1]
+			inode, err := strconv.ParseUint(inodeStr, 10, 64)
+			if err != nil || inode == 0 {
+				continue
+			}
+			if _, wanted := wantInodes[inode]; !wanted {
+				continue
+			}
+			if _, exists := owners[inode]; exists {
+				continue
+			}
+			if !procLoaded {
+				procName = readProcProcessName(procRoot, name)
+				procLoaded = true
+			}
+			owners[inode] = socketOwner{pid: pid, process: procName}
+			if len(owners) == len(wantInodes) {
+				return owners
+			}
+		}
+	}
+	return owners
+}
+
+func readProcProcessName(procRoot, pidStr string) string {
+	var comm string
+	if data, err := os.ReadFile(filepath.Join(procRoot, pidStr, "comm")); err == nil {
+		comm = strings.TrimSpace(string(data))
+	}
+	if isPaqetIRProcess(comm) {
+		return comm
+	}
+	if data, err := os.ReadFile(filepath.Join(procRoot, pidStr, "cmdline")); err == nil && len(data) > 0 {
+		argv0 := string(bytes.SplitN(data, []byte{0}, 2)[0])
+		if base := strings.TrimSpace(filepath.Base(strings.TrimSpace(argv0))); base != "" && base != "." && base != "/" {
+			if isPaqetIRProcess(base) || comm == "" {
+				return base
+			}
+		}
+	}
+	return comm
 }
 
 // parseProcNetSockets parses Linux /proc/net/{tcp,tcp6,udp,udp6} tables and returns
@@ -334,9 +433,16 @@ func parseProcNetSockets(proto string, ipv6 bool, data []byte) ([]ListeningSocke
 		if !ok || ap.Port() == 0 {
 			continue
 		}
+		var inode uint64
+		if len(fields) > 9 {
+			if v, err := strconv.ParseUint(fields[9], 10, 64); err == nil {
+				inode = v
+			}
+		}
 		out = append(out, ListeningSocket{
 			Protocol: proto,
 			Addr:     ap,
+			Inode:    inode,
 		})
 	}
 	if err := scanner.Err(); err != nil {

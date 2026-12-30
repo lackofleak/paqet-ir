@@ -94,6 +94,7 @@ type simHubServerTransport struct {
 	local     netip.AddrPort
 	rxCh      chan tcpstate.Segment
 	closed    atomic.Bool
+	blackhole atomic.Bool
 	closeCh   chan struct{}
 	closeOnce sync.Once
 }
@@ -115,7 +116,7 @@ func (s *simHubServerTransport) Send(seg tcpstate.Segment) error {
 	s.hub.mu.RLock()
 	ct := s.hub.clients[seg.Remote]
 	s.hub.mu.RUnlock()
-	if ct == nil || ct.closed.Load() {
+	if ct == nil || ct.closed.Load() || ct.blackhole.Load() {
 		return nil
 	}
 
@@ -151,6 +152,7 @@ type simHubClientTransport struct {
 	local     netip.AddrPort
 	rxCh      chan tcpstate.Segment
 	closed    atomic.Bool
+	blackhole atomic.Bool
 	closeCh   chan struct{}
 	closeOnce sync.Once
 	finSent   atomic.Uint64
@@ -161,6 +163,10 @@ func (c *simHubClientTransport) LocalAddr() netip.AddrPort { return c.local }
 func (c *simHubClientTransport) Send(seg tcpstate.Segment) error {
 	if c.closed.Load() {
 		return tcpstate.ErrClosed
+	}
+	if c.blackhole.Load() {
+		c.hub.totalClient.Add(1)
+		return nil
 	}
 	c.hub.totalClient.Add(1)
 	if seg.Flags.FIN {
@@ -1155,5 +1161,117 @@ func TestPoolManager_AutoModeTLS13RetryCooldownAndProbeTimeout(t *testing.T) {
 	}
 	if reqProbe.StealthMode != irconfig.StealthModeAuto {
 		t.Fatalf("expected auto mode for winning probe session, got %q", reqProbe.StealthMode)
+	}
+}
+
+func TestStaleSilentSession_ZeroChatterProbeAndEvict(t *testing.T) {
+	psk := make([]byte, tls13.PSKLen)
+	_, _ = rand.Read(psk)
+	iranCfg, kharejCfg := newTestPairConfigs(t, "stale-probe.example.test", psk)
+	iranCfg.Stealth.Idle.ZeroChatter = irconfig.BoolPtr(true)
+	iranCfg.Stealth.Idle.IdleCloseMin = irconfig.D(10 * time.Minute)
+	iranCfg.Stealth.Idle.IdleCloseMax = irconfig.D(15 * time.Minute)
+	iranCfg.Pool.Sessions = 1
+
+	// Simple loopback echo target on Kharej.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	kharejCfg.AllowedTargets = []string{echoLn.Addr().String()}
+
+	_, _, dialer, records, recMu := startTestServerAndDialer(t, iranCfg, kharejCfg, ServerOptions{})
+
+	pm, err := NewPoolManager(iranCfg, PoolManagerOptions{
+		Dialer:               dialer,
+		StaleSilentThreshold: 80 * time.Millisecond,
+		StaleProbeTimeout:    250 * time.Millisecond,
+		StreamOpenTimeout:    3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewPoolManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := pm.Start(ctx); err != nil {
+		t.Fatalf("pm.Start: %v", err)
+	}
+	defer pm.Close()
+
+	// 1. Open initial stream to establish session #1 and populate LastRxAt.
+	c1, err := pm.OpenStream(ctx, irconfig.ProtoTCP, echoLn.Addr().String())
+	if err != nil {
+		t.Fatalf("initial OpenStream: %v", err)
+	}
+	msg1 := []byte("hello-before-idle")
+	if _, err := c1.Write(msg1); err != nil {
+		t.Fatalf("c1.Write: %v", err)
+	}
+	got1 := make([]byte, len(msg1))
+	if _, err := io.ReadFull(c1, got1); err != nil {
+		t.Fatalf("c1.ReadFull: %v", err)
+	}
+	if !bytes.Equal(got1, msg1) {
+		t.Fatalf("echo1 mismatch: got %q want %q", got1, msg1)
+	}
+	_ = c1.Close()
+
+	recMu.Lock()
+	if len(*records) != 1 {
+		recMu.Unlock()
+		t.Fatalf("expected 1 dialed session, got %d", len(*records))
+	}
+	firstRec := (*records)[0]
+	recMu.Unlock()
+
+	// 2. Simulate intermediate NAT/DPI silently dropping session #1 while idle for > threshold.
+	firstRec.transport.blackhole.Store(true)
+	time.Sleep(120 * time.Millisecond)
+
+	// 3. First OpenStream after silence must probe session #1, evict it on blackhole,
+	// dial session #2 transparently, and succeed on the very first call!
+	openStart := time.Now()
+	c2, err := pm.OpenStream(ctx, irconfig.ProtoTCP, echoLn.Addr().String())
+	if err != nil {
+		t.Fatalf("post-idle OpenStream failed: %v", err)
+	}
+	defer c2.Close()
+	if elapsed := time.Since(openStart); elapsed > 2*time.Second {
+		t.Fatalf("post-idle OpenStream took too long (%v); stale probe should evict fast", elapsed)
+	}
+
+	msg2 := []byte("hello-after-evict")
+	if _, err := c2.Write(msg2); err != nil {
+		t.Fatalf("c2.Write: %v", err)
+	}
+	got2 := make([]byte, len(msg2))
+	if _, err := io.ReadFull(c2, got2); err != nil {
+		t.Fatalf("c2.ReadFull: %v", err)
+	}
+	if !bytes.Equal(got2, msg2) {
+		t.Fatalf("echo2 mismatch: got %q want %q", got2, msg2)
+	}
+
+	recMu.Lock()
+	dialCount := len(*records)
+	recMu.Unlock()
+	if dialCount < 2 {
+		t.Fatalf("expected stale blackholed session to be replaced by a fresh dial, got %d total dials", dialCount)
+	}
+	if !firstRec.sess.IsClosed() {
+		t.Fatal("expected evicted stale session #1 to be closed")
 	}
 }

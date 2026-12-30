@@ -173,6 +173,7 @@ type Conn struct {
 	largestAcked       uint32
 	hasLargestAcked    bool
 	lastAckElicitingAt time.Time
+	unackedSince       time.Time
 	ptoCount           uint32
 
 	// Receiver SACK & OOO-proof pre-FEC raw wire loss state.
@@ -1342,6 +1343,11 @@ func (c *Conn) onAckFrameLocked(af ackFrame, now time.Time) bool {
 
 	if newlyAckedCount > 0 {
 		c.ptoCount = 0
+		if c.hasAckElicitingInFlightLocked() {
+			c.unackedSince = now
+		} else {
+			c.unackedSince = time.Time{}
+		}
 	}
 
 	// 3. Path-isolated surgical SACK loss detection (RFC 9002 + FEC parity grace window).
@@ -1547,7 +1553,11 @@ func (c *Conn) txLoop() {
 				return
 			}
 			now := c.nowFn()
-			job, waitDur, needTimer := c.buildNextPacket(now, scratchPool[0][:0])
+			job, waitDur, needTimer, dead := c.buildNextPacket(now, scratchPool[0][:0])
+			if dead {
+				go c.Close()
+				return
+			}
 			if len(job.pkt) > 0 {
 				if cap(job.pkt) > cap(scratchPool[0]) {
 					scratchPool[0] = job.pkt[:0]
@@ -1658,12 +1668,12 @@ func (c *Conn) buildNextBulkForPath(now time.Time, dst []byte, pathID uint8) ([]
 // buildNextPacket executes the 3-tier priority QoS scheduler, multi-path path selection,
 // BBR pacing check, PTO/blackhole check, and Adaptive FEC parity generation under c.mu,
 // returning a wire packet ready to transmit outside the lock (or the next wakeup duration).
-func (c *Conn) buildNextPacket(now time.Time, dst []byte) (job txOut, nextWait time.Duration, hasWait bool) {
+func (c *Conn) buildNextPacket(now time.Time, dst []byte) (job txOut, nextWait time.Duration, hasWait bool, dead bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if c.closed.Load() {
-		return txOut{}, 0, false
+		return txOut{}, 0, false, false
 	}
 
 	// 0. Flush any pending authenticated FramePathAck replies immediately (highest priority).
@@ -1692,7 +1702,7 @@ func (c *Conn) buildNextPacket(now time.Time, dst []byte) (job txOut, nextWait t
 			pktConn:    target.pktConn,
 			remoteAddr: target.remoteAddr,
 			pathID:     target.id,
-		}, 0, false
+		}, 0, false, false
 	}
 
 	// 0a. Path-isolated RFC 9002 Loss Detection Timer + Hitless Single-Path Blackhole Detection.
@@ -1758,6 +1768,11 @@ func (c *Conn) buildNextPacket(now time.Time, dst []byte) (job txOut, nextWait t
 		ptoDur := ctrlPath.cc.PTO(c.ptoCount)
 		if now.Sub(c.lastAckElicitingAt) >= ptoDur {
 			c.ptoCount++
+			if c.ptoCount >= 5 && !c.unackedSince.IsZero() &&
+				now.Sub(c.unackedSince) >= 5*time.Second &&
+				c.lastRxNs.Load() < c.unackedSince.UnixNano() {
+				return txOut{}, 0, false, true
+			}
 			c.lastAckElicitingAt = now
 			// Re-queue up to 4 oldest in-flight packets for tail loss recovery and retire
 			// their old PacketNums so retransmitted frames carry fresh monotonic PacketNums.
@@ -1808,7 +1823,7 @@ func (c *Conn) buildNextPacket(now time.Time, dst []byte) (job txOut, nextWait t
 					pktConn:    ctrlPath.pktConn,
 					remoteAddr: ctrlPath.remoteAddr,
 					pathID:     ctrlPath.id,
-				}, 0, false
+				}, 0, false, false
 			}
 		}
 	}
@@ -1876,7 +1891,7 @@ func (c *Conn) buildNextPacket(now time.Time, dst []byte) (job txOut, nextWait t
 		if pPath == nil && wait > 0 {
 			if !ackDue && !hasCtrlUpdates && !c.hasUrgentTier1Locked(now) {
 				w, ok := computeNextWait(wait)
-				return txOut{}, w, ok
+				return txOut{}, w, ok, false
 			}
 		} else if pPath != nil {
 			c.pendingParity = c.pendingParity[1:]
@@ -1918,14 +1933,14 @@ func (c *Conn) buildNextPacket(now time.Time, dst []byte) (job txOut, nextWait t
 			// measures exact delivered wire bytes (data + parity) on the exact path parity traversed,
 			// without ever retransmitting lost parity or triggering PTO!
 			c.recordSentPacketLocked(pktNum, pPath, dupP, now, len(out), false, false, 0, 0, nil)
-			return res, 0, false
+			return res, 0, false, false
 		}
 	}
 
 	// 2. Check Tier-1 Interactive Priority (strictly ahead of Tier-2 bulk; bypasses pacer for small packets!).
 	tier1PaceWait := time.Duration(0)
 	if out, ok, pWait := c.tryBuildTier1PacketLocked(now, dst, ackDue, hasCtrlUpdates, dupActive); ok {
-		return out, 0, false
+		return out, 0, false, false
 	} else if pWait > 0 {
 		tier1PaceWait = pWait
 	}
@@ -1945,7 +1960,7 @@ func (c *Conn) buildNextPacket(now time.Time, dst []byte) (job txOut, nextWait t
 				}
 				if wait == 0 {
 					if out, ok := c.tryBuildTier2PacketLocked(now, dst, ackDue, hasCtrlUpdates, p1, p2); ok {
-						return out, 0, false
+						return out, 0, false, false
 					}
 				} else {
 					bulkPaceWait = wait
@@ -1955,7 +1970,7 @@ func (c *Conn) buildNextPacket(now time.Time, dst []byte) (job txOut, nextWait t
 			bPath, wait, _ := c.selectBulkPathLocked(now, c.maxPktSize)
 			if bPath != nil {
 				if out, ok := c.tryBuildTier2PacketLocked(now, dst, ackDue, hasCtrlUpdates, bPath, nil); ok {
-					return out, 0, false
+					return out, 0, false, false
 				}
 			} else if wait > 0 {
 				bulkPaceWait = wait
@@ -1967,7 +1982,7 @@ func (c *Conn) buildNextPacket(now time.Time, dst []byte) (job txOut, nextWait t
 				wait = tier1PaceWait
 			}
 			w, ok := computeNextWait(wait)
-			return txOut{}, w, ok
+			return txOut{}, w, ok, false
 		}
 	}
 
@@ -1975,7 +1990,7 @@ func (c *Conn) buildNextPacket(now time.Time, dst []byte) (job txOut, nextWait t
 	if ackDue || hasCtrlUpdates {
 		out := c.buildControlOnlyPacketLocked(now, dst, ackDue, hasCtrlUpdates, dupActive)
 		if len(out.pkt) > 0 {
-			return out, 0, false
+			return out, 0, false, false
 		}
 	}
 
@@ -2001,7 +2016,7 @@ func (c *Conn) buildNextPacket(now time.Time, dst []byte) (job txOut, nextWait t
 					pktConn:    p.pktConn,
 					remoteAddr: p.remoteAddr,
 					pathID:     p.id,
-				}, 0, false
+				}, 0, false, false
 			}
 		}
 	}
@@ -2021,7 +2036,7 @@ func (c *Conn) buildNextPacket(now time.Time, dst []byte) (job txOut, nextWait t
 		}
 	}
 	w, ok := computeNextWait(wait)
-	return txOut{}, w, ok
+	return txOut{}, w, ok, false
 }
 
 func (c *Conn) hasUrgentTier1Locked(now time.Time) bool {
@@ -2663,5 +2678,8 @@ func (c *Conn) recordSentPacketLocked(pktNum uint32, target, dupTarget *pathStat
 	c.bytesInFlight += wireBytes
 	if ackEliciting {
 		c.lastAckElicitingAt = now
+		if c.unackedSince.IsZero() {
+			c.unackedSince = now
+		}
 	}
 }

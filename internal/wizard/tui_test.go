@@ -243,6 +243,11 @@ func TestTUIWizard_KharejFlowArrowsHotkeysEscValidationAndReview(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildConfig failed: %v", err)
 	}
+	if !cfg.Network.Multipath.Enabled ||
+		cfg.Network.Multipath.Mode != irconfig.MultipathModeStripe ||
+		!cfg.Network.Multipath.BondDualStack {
+		t.Fatalf("expected Kharej dual+multipath config to set bond_dual_stack=true, got %+v", cfg.Network.Multipath)
+	}
 	tok, err := pairing.FromKharejConfig(cfg, m.state.localV4, m.state.localV6)
 	if err != nil {
 		t.Fatalf("FromKharejConfig failed: %v", err)

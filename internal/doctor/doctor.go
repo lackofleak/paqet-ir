@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -224,6 +225,9 @@ type NICOffloadInfo struct {
 type ListeningSocket struct {
 	Protocol string         // "tcp" or "udp"
 	Addr     netip.AddrPort // Unmapped IPv4 or IPv6 local endpoint
+	Inode    uint64         // Linux procfs socket inode (0 if unavailable)
+	PID      int            // Owning process PID (0 if unknown)
+	Process  string         // Owning process name (e.g. "paqet-ir", empty if unknown)
 }
 
 // SystemInspector abstracts Linux OS, capability, AF_PACKET, netdisc, offload, TLS,
@@ -828,10 +832,13 @@ func checkPortConflicts(cfg *irconfig.Config, snap *netdisc.LinkSnapshot, sys Sy
 		if parseErr != nil {
 			continue
 		}
-		if conflict, ok := findSocketConflict(sockets, proto, target); ok {
-			failures = append(failures, fmt.Sprintf("forward %q (%s %s) conflicts with existing listener %s %s",
-				f.Name, proto, target, conflict.Protocol, conflict.Addr))
+		if conflict, hasConflict, selfSock, hasSelf := findSocketConflicts(sockets, proto, target); hasConflict {
+			failures = append(failures, fmt.Sprintf("forward %q (%s %s) conflicts with existing listener %s %s%s",
+				f.Name, proto, target, conflict.Protocol, conflict.Addr, formatConflictOwner(conflict)))
 			remediations = append(remediations, fmt.Sprintf("Change forward %q listen address from %s to an unoccupied port or stop the conflicting process.", f.Name, target))
+		} else if hasSelf {
+			details = append(details, fmt.Sprintf("forward %q (%s %s): %s bound by running %s (%s)",
+				f.Name, proto, target, selfSock.Addr, selfSock.Process, formatOwnerPID(selfSock.PID)))
 		} else {
 			details = append(details, fmt.Sprintf("forward %q (%s %s): free", f.Name, proto, target))
 		}
@@ -840,10 +847,13 @@ func checkPortConflicts(cfg *irconfig.Config, snap *netdisc.LinkSnapshot, sys Sy
 	// 2. Check status.listen when enabled
 	if cfg.Status.Enabled && strings.TrimSpace(cfg.Status.Listen) != "" {
 		if target, parseErr := parseAddrPort(cfg.Status.Listen); parseErr == nil {
-			if conflict, ok := findSocketConflict(sockets, irconfig.ProtoTCP, target); ok {
-				failures = append(failures, fmt.Sprintf("status.listen (tcp %s) conflicts with existing listener %s %s",
-					target, conflict.Protocol, conflict.Addr))
+			if conflict, hasConflict, selfSock, hasSelf := findSocketConflicts(sockets, irconfig.ProtoTCP, target); hasConflict {
+				failures = append(failures, fmt.Sprintf("status.listen (tcp %s) conflicts with existing listener %s %s%s",
+					target, conflict.Protocol, conflict.Addr, formatConflictOwner(conflict)))
 				remediations = append(remediations, fmt.Sprintf("Change status.listen from %s to an unoccupied loopback port.", target))
+			} else if hasSelf {
+				details = append(details, fmt.Sprintf("status.listen (tcp %s): %s bound by running %s (%s)",
+					target, selfSock.Addr, selfSock.Process, formatOwnerPID(selfSock.PID)))
 			} else {
 				details = append(details, fmt.Sprintf("status.listen (tcp %s): free", target))
 			}
@@ -853,6 +863,7 @@ func checkPortConflicts(cfg *irconfig.Config, snap *netdisc.LinkSnapshot, sys Sy
 	// 3. On Kharej, warn if another process is listening publicly/wildcard on tunnel_port.
 	if cfg.Role == irconfig.RoleKharej && cfg.Network.TunnelPort > 0 {
 		var tunnelMatches []string
+		var selfMatches []string
 		for _, s := range sockets {
 			if s.Protocol != irconfig.ProtoTCP || s.Addr.Port() != cfg.Network.TunnelPort {
 				continue
@@ -866,7 +877,11 @@ func checkPortConflicts(cfg *irconfig.Config, snap *netdisc.LinkSnapshot, sys Sy
 			// or conservatively any non-loopback bind when link discovery did not run.
 			hasLocalHint := snap != nil && (snap.IPv4 != nil || snap.IPv6 != nil)
 			if addr.IsUnspecified() || matchesLocalIP(addr, cfg, snap) || !hasLocalHint {
-				tunnelMatches = append(tunnelMatches, s.Addr.String())
+				if isPaqetIRProcess(s.Process) {
+					selfMatches = append(selfMatches, fmt.Sprintf("%s bound by running %s (%s)", s.Addr, s.Process, formatOwnerPID(s.PID)))
+				} else {
+					tunnelMatches = append(tunnelMatches, s.Addr.String()+formatConflictOwner(s))
+				}
 			}
 		}
 		if len(tunnelMatches) > 0 {
@@ -875,6 +890,10 @@ func checkPortConflicts(cfg *irconfig.Config, snap *netdisc.LinkSnapshot, sys Sy
 			warnings = append(warnings, fmt.Sprintf("another process is already listening on tunnel_port %d (%s)",
 				cfg.Network.TunnelPort, strings.Join(tunnelMatches, ", ")))
 			remediations = append(remediations, fmt.Sprintf("Choose an unoccupied network.tunnel_port unless sharing port %d intentionally with a fallback/coexistence setup.", cfg.Network.TunnelPort))
+		} else if len(selfMatches) > 0 {
+			sort.Strings(selfMatches)
+			selfMatches = dedupeStrings(selfMatches)
+			details = append(details, fmt.Sprintf("tunnel_port (tcp/%d): %s", cfg.Network.TunnelPort, strings.Join(selfMatches, ", ")))
 		} else {
 			details = append(details, fmt.Sprintf("tunnel_port (tcp/%d): no public listener conflict", cfg.Network.TunnelPort))
 		}
@@ -1045,13 +1064,50 @@ func parseAddrPort(endpoint string) (netip.AddrPort, error) {
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
 }
 
-func findSocketConflict(sockets []ListeningSocket, proto string, target netip.AddrPort) (ListeningSocket, bool) {
-	for _, s := range sockets {
-		if socketConflicts(s, proto, target) {
-			return s, true
-		}
+func isPaqetIRProcess(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return false
 	}
-	return ListeningSocket{}, false
+	return filepath.Base(trimmed) == "paqet-ir"
+}
+
+func formatOwnerPID(pid int) string {
+	if pid > 0 {
+		return fmt.Sprintf("pid=%d", pid)
+	}
+	return "pid=unknown"
+}
+
+func formatConflictOwner(s ListeningSocket) string {
+	proc := strings.TrimSpace(s.Process)
+	switch {
+	case proc != "" && s.PID > 0:
+		return fmt.Sprintf(" (process=%s pid=%d)", proc, s.PID)
+	case proc != "":
+		return fmt.Sprintf(" (process=%s)", proc)
+	case s.PID > 0:
+		return fmt.Sprintf(" (pid=%d)", s.PID)
+	default:
+		return ""
+	}
+}
+
+func findSocketConflicts(sockets []ListeningSocket, proto string, target netip.AddrPort) (conflict ListeningSocket, hasConflict bool, self ListeningSocket, hasSelf bool) {
+	for _, s := range sockets {
+		if !socketConflicts(s, proto, target) {
+			continue
+		}
+		if isPaqetIRProcess(s.Process) {
+			if !hasSelf {
+				self = s
+				hasSelf = true
+			}
+			continue
+		}
+		return s, true, ListeningSocket{}, false
+	}
+	return ListeningSocket{}, false, self, hasSelf
 }
 
 func socketConflicts(sock ListeningSocket, proto string, target netip.AddrPort) bool {

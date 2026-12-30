@@ -28,9 +28,11 @@ const (
 	defaultStreamOpenTimeout = 10 * time.Second
 	defaultBackoffMin        = 500 * time.Millisecond
 	defaultBackoffMax         = 30 * time.Second
-	defaultPingTimeout        = 5 * time.Second
-	defaultAutoProbeTimeout   = 10 * time.Second
-	defaultTLS13RetryCooldown = 15 * time.Minute
+	defaultPingTimeout          = 5 * time.Second
+	defaultAutoProbeTimeout     = 10 * time.Second
+	defaultTLS13RetryCooldown   = 15 * time.Minute
+	defaultStaleSilentThreshold = 45 * time.Second
+	defaultStaleProbeTimeout    = 1500 * time.Millisecond
 )
 
 var (
@@ -103,11 +105,13 @@ type PoolManagerOptions struct {
 	DrainTimeout      time.Duration
 	DialTimeout       time.Duration
 	StreamOpenTimeout time.Duration
-	BackoffMin        time.Duration
-	BackoffMax        time.Duration
-	PingTimeout       time.Duration
-	RandFloat64       func() float64 // Returns [0.0, 1.0)
-	RandDuration      func(min, max time.Duration) time.Duration
+	BackoffMin           time.Duration
+	BackoffMax           time.Duration
+	PingTimeout          time.Duration
+	StaleSilentThreshold time.Duration // Override post-idle silence threshold (default 45s)
+	StaleProbeTimeout    time.Duration // Override post-idle liveness Ping timeout (default 1500ms)
+	RandFloat64          func() float64 // Returns [0.0, 1.0)
+	RandDuration         func(min, max time.Duration) time.Duration
 }
 
 type managedSession struct {
@@ -129,11 +133,13 @@ type PoolManager struct {
 	drainTimeout      time.Duration
 	dialTimeout       time.Duration
 	streamOpenTimeout time.Duration
-	backoffMin        time.Duration
-	backoffMax        time.Duration
-	pingTimeout       time.Duration
-	randFloat         func() float64
-	randDur           func(min, max time.Duration) time.Duration
+	backoffMin           time.Duration
+	backoffMax           time.Duration
+	pingTimeout          time.Duration
+	staleSilentThreshold time.Duration
+	staleProbeTimeout    time.Duration
+	randFloat            func() float64
+	randDur              func(min, max time.Duration) time.Duration
 
 	ipv6RotPrefix netip.Prefix
 	hasIPv6Rot    bool
@@ -214,6 +220,14 @@ func NewPoolManager(cfg *irconfig.Config, opts PoolManagerOptions) (*PoolManager
 	if pingTO <= 0 {
 		pingTO = defaultPingTimeout
 	}
+	staleSilentThresh := opts.StaleSilentThreshold
+	if staleSilentThresh <= 0 {
+		staleSilentThresh = defaultStaleSilentThreshold
+	}
+	staleProbeTO := opts.StaleProbeTimeout
+	if staleProbeTO <= 0 {
+		staleProbeTO = defaultStaleProbeTimeout
+	}
 	randDur := opts.RandDuration
 	if randDur == nil {
 		randDur = cryptoRandDuration
@@ -224,18 +238,20 @@ func NewPoolManager(cfg *irconfig.Config, opts PoolManagerOptions) (*PoolManager
 	}
 
 	m := &PoolManager{
-		cfg:               cfg,
-		dialer:            opts.Dialer,
-		clock:             clk,
-		drainTimeout:      drainTO,
-		dialTimeout:       dialTO,
-		streamOpenTimeout: openTO,
-		backoffMin:        backoffMin,
-		backoffMax:        backoffMax,
-		pingTimeout:       pingTO,
-		randFloat:         randFloat,
-		randDur:           randDur,
-		maintWakeCh:       make(chan struct{}, 1),
+		cfg:                  cfg,
+		dialer:               opts.Dialer,
+		clock:                clk,
+		drainTimeout:         drainTO,
+		dialTimeout:          dialTO,
+		streamOpenTimeout:    openTO,
+		backoffMin:           backoffMin,
+		backoffMax:           backoffMax,
+		pingTimeout:          pingTO,
+		staleSilentThreshold: staleSilentThresh,
+		staleProbeTimeout:    staleProbeTO,
+		randFloat:            randFloat,
+		randDur:              randDur,
+		maintWakeCh:          make(chan struct{}, 1),
 	}
 	if cfg.Stealth.Mode == irconfig.StealthModeStatelessPSK {
 		m.activeStealthMode.Store(irconfig.StealthModeStatelessPSK)
@@ -378,6 +394,30 @@ func (m *PoolManager) Close() error {
 	return firstErr
 }
 
+// verifyStaleSessionLiveness probes an existing session under zero_chatter mode when it
+// has been completely silent for >= staleSilentThreshold (default 45s) so an intermediate
+// NAT/DPI-expired flow is evicted immediately instead of stalling the first user stream.
+func (m *PoolManager) verifyStaleSessionLiveness(ctx context.Context, sess *StealthSession) error {
+	if !m.idle.ZeroChatter() || sess == nil {
+		return nil
+	}
+	thresh := m.staleSilentThreshold
+	if thresh <= 0 {
+		thresh = defaultStaleSilentThreshold
+	}
+	lastRx := sess.LastRxAt()
+	if lastRx.IsZero() || m.clock.Now().Sub(lastRx) < thresh {
+		return nil
+	}
+	probeTO := m.staleProbeTimeout
+	if probeTO <= 0 {
+		probeTO = defaultStaleProbeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, probeTO)
+	defer cancel()
+	return sess.Ping(probeCtx)
+}
+
 // OpenStream lazily wakes the pool if idle-sleeping, selects the least-loaded
 // healthy session (dialing if needed), and opens a framed stream for proto ("tcp"
 // or "udp") targeting target ("host:port").
@@ -391,7 +431,12 @@ func (m *PoolManager) OpenStream(ctx context.Context, proto, target string) (net
 
 	m.idle.Wake()
 
-	for attempt := 0; attempt < 2; attempt++ {
+	maxAttempts := m.sessionCount() + 2
+	if maxAttempts < 2 {
+		maxAttempts = 2
+	}
+	openAttempts := 0
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		sess := m.pickSession()
 		if sess == nil {
 			var err error
@@ -402,6 +447,12 @@ func (m *PoolManager) OpenStream(ctx context.Context, proto, target string) (net
 				}
 				return nil, err
 			}
+		} else if err := m.verifyStaleSessionLiveness(ctx, sess); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			m.handleBrokenSession(sess)
+			continue
 		}
 
 		// Trigger background fill up to pool.sessions when awake.
@@ -431,6 +482,10 @@ func (m *PoolManager) OpenStream(ctx context.Context, proto, target string) (net
 		if !errors.Is(err, ErrSessionDrain) {
 			m.handleBrokenSession(sess)
 		}
+		openAttempts++
+		if openAttempts >= 2 {
+			break
+		}
 	}
 
 	if m.activeStreams.Load() == 0 && m.sessionCount() == 0 {
@@ -452,7 +507,12 @@ func (m *PoolManager) OpenDatagramFlow(ctx context.Context, target string) (brid
 
 	m.idle.Wake()
 
-	for attempt := 0; attempt < 2; attempt++ {
+	maxAttempts := m.sessionCount() + 2
+	if maxAttempts < 2 {
+		maxAttempts = 2
+	}
+	openAttempts := 0
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		sess := m.pickSession()
 		if sess == nil {
 			var err error
@@ -463,6 +523,12 @@ func (m *PoolManager) OpenDatagramFlow(ctx context.Context, target string) (brid
 				}
 				return nil, err
 			}
+		} else if err := m.verifyStaleSessionLiveness(ctx, sess); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			m.handleBrokenSession(sess)
+			continue
 		}
 
 		if m.sessionCount() < m.targetSessions() {
@@ -489,6 +555,10 @@ func (m *PoolManager) OpenDatagramFlow(ctx context.Context, target string) (brid
 		}
 		if !errors.Is(err, ErrSessionDrain) {
 			m.handleBrokenSession(sess)
+		}
+		openAttempts++
+		if openAttempts >= 2 {
+			break
 		}
 	}
 
@@ -860,7 +930,9 @@ func (m *PoolManager) dialManagedSessionWithProbe(ctx context.Context, family st
 	m.recordActiveStealthAndDesync(sess.StealthMode(), sess.DesyncStrategy())
 	sess.SetCallbacks(m.onSessionStreamDelta, m.onSessionDrained)
 
-	// Attach configured Active-Active Multi-Path secondary subflows (dual-stack bond & IPv6 /64 stripes).
+	// Attach configured Active-Active Multi-Path secondary subflows asynchronously
+	// (dual-stack bond & IPv6 /64 stripes) so the primary StealthSession returns
+	// immediately and the first user stream never blocks on secondary dials.
 	if m.cfg.Network.Multipath.Enabled &&
 		m.cfg.Network.Multipath.EffectiveMode() != irconfig.MultipathModeOff &&
 		m.cfg.Transport.EffectiveEngine() == irconfig.EngineV2 {
@@ -872,7 +944,21 @@ func (m *PoolManager) dialManagedSessionWithProbe(ctx context.Context, family st
 			if sess.DesyncStrategy() != "" {
 				subPrimaryReq.DesyncStrategy = sess.DesyncStrategy()
 			}
-			m.attachConfiguredSubflows(dialCtx, sess, sd, subPrimaryReq)
+			m.mu.Lock()
+			if !m.closed.Load() && !sess.IsClosed() {
+				baseCtx := m.ctx
+				if baseCtx == nil {
+					baseCtx = context.Background()
+				}
+				m.wg.Add(1)
+				m.mu.Unlock()
+				go func() {
+					defer m.wg.Done()
+					m.attachConfiguredSubflows(baseCtx, sess, sd, subPrimaryReq)
+				}()
+			} else {
+				m.mu.Unlock()
+			}
 		}
 	}
 
@@ -966,17 +1052,24 @@ func (m *PoolManager) attachConfiguredSubflows(ctx context.Context, sess *Stealt
 		}
 	}
 
+	subTimeout := m.dialTimeout
+	if subTimeout <= 0 || subTimeout > 5*time.Second {
+		subTimeout = 5 * time.Second
+	}
 	for _, subReq := range specs {
-		if ctx.Err() != nil || sess.IsClosed() {
+		if ctx.Err() != nil || sess.IsClosed() || m.closed.Load() {
 			return
 		}
-		subPC, err := sd.DialSubflow(ctx, subReq)
+		subCtx, cancel := context.WithTimeout(ctx, subTimeout)
+		subPC, err := sd.DialSubflow(subCtx, subReq)
 		if err != nil {
+			cancel()
 			continue
 		}
-		if _, err := sess.AttachSubflow(ctx, subPC, subReq.RemoteAddr, subReq.Family); err != nil {
+		if _, err := sess.AttachSubflow(subCtx, subPC, subReq.RemoteAddr, subReq.Family); err != nil {
 			_ = subPC.Close()
 		}
+		cancel()
 	}
 }
 

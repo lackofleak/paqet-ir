@@ -779,6 +779,18 @@ func warmupPing(t *testing.T, addr string) {
 	}
 }
 
+func waitForActivePaths(t *testing.T, pm *pool.PoolManager, want int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if pm.Stats().ActivePaths >= want {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d active paths (got %d)", want, pm.Stats().ActivePaths)
+}
+
 // TestPhase3_PerFlowShapingBypass proves Active-Active Multi-Path striping across 2 paths
 // each capped to 30 Mbps (90ms RTT, 3% loss) breaks the per-flow shaping ceiling on a single
 // TCP stream (>= 48 Mbps, >= 1.6x single-flow cap) with Wire Overhead <= 1.25x.
@@ -828,6 +840,7 @@ func TestPhase3_PerFlowShapingBypass(t *testing.T) {
 	hub2.paths[0].c2s.startCapture()
 	hub2.paths[1].c2s.startCapture()
 	warmupPing(t, br2.BoundAddrs()["tcp-ping"])
+	waitForActivePaths(t, pm2, 2, 5*time.Second)
 	dur2, err := transferBulkTCP(t, br2.BoundAddrs()["tcp-bulk"], bulkBytes, nil)
 	if err != nil {
 		t.Fatalf("2-path striping transfer failed: %v", err)
@@ -916,6 +929,7 @@ func TestPhase3_HitlessPathBlackhole(t *testing.T) {
 	defer clean()
 
 	warmupPing(t, br.BoundAddrs()["tcp-ping"])
+	waitForActivePaths(t, pm, 2, 5*time.Second)
 
 	var (
 		blackholeAt time.Time
@@ -1017,6 +1031,7 @@ func TestPhase3_EmergencyRedundantBlackout(t *testing.T) {
 	defer clean2()
 
 	warmupPing(t, br2.BoundAddrs()["tcp-ping"])
+	waitForActivePaths(t, pm2, 2, 5*time.Second)
 	dur2, err := transferBulkTCP(t, br2.BoundAddrs()["tcp-bulk"], bulkBytes, nil)
 	if err != nil {
 		t.Fatalf("2-path emergency redundant transfer failed: %v", err)

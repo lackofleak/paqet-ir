@@ -437,6 +437,9 @@ func (st *wizardState) buildConfig() (*irconfig.Config, error) {
 		if st.multipathMode != "" && st.multipathMode != irconfig.MultipathModeOff {
 			mpCfg.Enabled = true
 			mpCfg.Mode = st.multipathMode
+			if st.mode == irconfig.ModeDual {
+				mpCfg.BondDualStack = true
+			}
 		}
 
 		var sni, certFile, keyFile, fallbackAddr string
