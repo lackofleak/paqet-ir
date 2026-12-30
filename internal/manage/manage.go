@@ -77,6 +77,14 @@ func (defaultFirewallRemover) Remove(ctx context.Context, cfg *irconfig.Config) 
 	return firewall.Remove(ctx, cfg)
 }
 
+func (defaultFirewallRemover) ListPaqetRules(ctx context.Context) ([]string, error) {
+	return firewall.ListPaqetRules(ctx)
+}
+
+func (defaultFirewallRemover) RemoveAllPaqetRules(ctx context.Context) ([]string, error) {
+	return firewall.RemoveAllPaqetRules(ctx)
+}
+
 type defaultFirewallVerifier struct{}
 
 func (defaultFirewallVerifier) VerifyApplied(ctx context.Context, cfg *irconfig.Config) (bool, string, error) {

@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F25C19?style=flat-square" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27+" />
   <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20eBPF%20TCX%20%7C%20nftables-22C55E?style=flat-square&logo=linux&logoColor=white" alt="Platform: Linux | eBPF TCX | nftables" />
-  <a href="https://github.com/lackofleak/paqet-ir/releases/latest"><img src="https://img.shields.io/badge/Release-v2.0.0-161B22?style=flat-square&labelColor=F25C19" alt="Release: v2.0.0" /></a>
+  <a href="https://github.com/lackofleak/paqet-ir/releases/latest"><img src="https://img.shields.io/badge/Release-v2.1.0-161B22?style=flat-square&labelColor=F25C19" alt="Release: v2.1.0" /></a>
 </p>
 
 <p align="center" dir="rtl">
@@ -109,7 +109,7 @@ Users ──▶ Iran Server (3x-ui / Marzban / Xray) ──▶ [ paqet-ir v2 Raw
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lackofleak/paqet-ir/main/scripts/install.sh -o install.sh
-sudo bash install.sh --from-release lackofleak/paqet-ir --version v2.0.0
+sudo bash install.sh --from-release lackofleak/paqet-ir --version v2.1.0
 ```
 
 </div>
@@ -119,7 +119,7 @@ sudo bash install.sh --from-release lackofleak/paqet-ir --version v2.0.0
 <details dir="rtl">
 <summary><strong>گیت‌هاب روی سرور ایران باز نمی‌شود؟</strong> روش نصب آفلاین در ۳۰ ثانیه</summary>
 
-فایل‌های `paqet-ir-linux-amd64`، `paqet-ir-linux-amd64.sha256` و `install.sh` را از [صفحه ریلیز v2.0.0](https://github.com/lackofleak/paqet-ir/releases/tag/v2.0.0) روی سرور خارج دانلود کنید، با `scp` به سرور ایران بفرستید و اجرا کنید:
+فایل‌های `paqet-ir-linux-amd64`، `paqet-ir-linux-amd64.sha256` و `install.sh` را از [صفحه ریلیز v2.1.0](https://github.com/lackofleak/paqet-ir/releases/tag/v2.1.0) روی سرور خارج دانلود کنید، با `scp` به سرور ایران بفرستید و اجرا کنید:
 
 <div dir="ltr">
 
@@ -133,9 +133,11 @@ sudo bash /tmp/install.sh --binary /tmp/paqet-ir-linux-amd64
 
 </details>
 
-### گام ۲: جفت‌سازی دو سرور با ویزارد داخلی (بدون نوشتن YAML)
+### گام ۲: جفت‌سازی دو سرور با ویزارد تعاملی TUI (بدون نوشتن YAML)
 
-همیشه کار را از سرور **خارج** شروع کنید؛ ویزارد کارت شبکه، IPها، MTU و پورت‌های آزاد را خودکار تشخیص می‌دهد و در پایان یک `Pairing Token` آماده به شما تحویل می‌دهد.
+همیشه کار را از سرور **خارج** شروع کنید — دستور `paqet-ir init` یک ویزارد تعاملی TUI اجرا می‌کند (پیمایش با جهت‌نما/`j`/`k` و انتخاب سریع با کلیدهای `1..9`، بازگشت با `Esc`، توضیح زنده هر فیلد، میان‌بر ورود پورت تنها مثل `28001` ← `127.0.0.1:28001`، پایش تداخل پورت، کارت بازبینی با محافظ بازنویسی و اجرای مستقیم `systemctl enable --now` در پایان). برای حالت متنی شماره‌دار از `--plain` و برای رد کردن استارت خودکار سرویس از `--no-start` استفاده کنید.
+
+> **راهنمای کامل ویزارد و نقشه پورت‌ها:** برای مشاهده نمودار نقش ۴ پورت، توضیح تمام فیلدها، تنظیمات پیشرفته نسخه v2 و راهنمای حذف کامل، به **[راهنمای جامع راه‌اندازی و حذف (`docs/SETUP_GUIDE.fa.md`)](docs/SETUP_GUIDE.fa.md)** مراجعه کنید.
 
 ۱. **روی سرور خارج اجرا کنید:**
 
@@ -147,7 +149,7 @@ sudo paqet-ir init
 
 </div>
 
-نقش را **`kharej`** انتخاب کنید، یک نام دلخواه برای تانل بگذارید (مثلاً **`edge-eu`**)، حالت پنهان‌سازی را تعیین کنید (**`auto`** پیشنهادی، یا **`stateless_psk`** بدون گواهی)، پورت مجاز بک‌اند روی Loopback (مثلاً `127.0.0.1:28001`) و IP سرور ایران را وارد کنید. در پایان خط **`paqet-ir://...`** چاپ‌شده را کپی کنید.
+نقش را **`kharej`** انتخاب کنید، یک نام دلخواه برای تانل بگذارید (مثلاً **`edge-eu`**)، حالت پنهان‌سازی را تعیین کنید (**`auto`** پیشنهادی، یا **`stateless_psk`** بدون گواهی)، پورت مجاز بک‌اند روی Loopback (مثلاً `28001` ← `127.0.0.1:28001`) و IP سرور ایران را وارد کنید. کارت بازبینی را تایید کنید، در صورت تمایل سرویس را همان‌جا استارت بزنید و توکن **`paqet-ir://...`** چاپ‌شده را کپی کنید.
 
 ۲. **روی سرور ایران اجرا کنید:**
 
@@ -159,9 +161,9 @@ sudo paqet-ir init
 
 </div>
 
-نقش را **`iran`** انتخاب کنید و همان **`paqet-ir://...`** را جای‌گذاری کنید تا IP خارج، پورت تانل، کلید PSK، SNI، MTU و پروفایل به‌صورت خودکار پر شوند. در آخر فقط پورت فوروارد داخلی را وارد کنید: **`127.0.0.1:18001` ← `127.0.0.1:28001`**.
+نقش را **`iran`** انتخاب کنید و همان **`paqet-ir://...`** را جای‌گذاری کنید تا IP خارج، پورت تانل، کلید PSK، SNI، MTU (با محافظ `Min-MTU Safeguard`) و پروفایل به‌صورت خودکار پر شوند. در آخر فقط پورت فوروارد داخلی را وارد کنید: **`18001` ← `28001`** (`127.0.0.1:18001` ← `127.0.0.1:28001`).
 
-۳. **سرویس را روی هر دو سرور استارت کنید:**
+۳. **بررسی یا اجرای دستی سرویس روی هر دو سرور** *(اگر پرسش اجرای خودکار ویزارد را رد کرده یا `--no-start` داده باشید)*:
 
 <div dir="ltr">
 
@@ -248,6 +250,7 @@ sudo paqet-ir doctor --evade  # بررسی AF_PACKET، AES-NI، eBPF TCX، Desyn
 
 | دستور | کاربرد |
 | :--- | :--- |
+| `sudo paqet-ir init [--plain] [--no-start]` | اجرای ویزارد تعاملی TUI (یا حالت متنی شماره‌دار) برای راه‌اندازی خارج/ایران؛ راهنما در [docs/SETUP_GUIDE.fa.md](docs/SETUP_GUIDE.fa.md) |
 | `sudo paqet-ir manage` | باز کردن داشبورد تعاملی تمام‌صفحه (TUI) با تله‌متری زنده |
 | `sudo paqet-ir list` | نمایش فهرست تانل‌ها و وضعیت کلی آن‌ها |
 | `sudo paqet-ir status <name> [--watch\|--json]` | نمایش جزئیات زنده، BtlBw، پینگ، رمزنگاری، Desync، مسیرها و شمارنده `RST` |
@@ -257,7 +260,8 @@ sudo paqet-ir doctor --evade  # بررسی AF_PACKET، AES-NI، eBPF TCX، Desyn
 | `sudo paqet-ir doctor -c <config> [--live] [--evade]` | بررسی سلامت کانفیگ، MTU، فایروال، تست زنده ارتباط و آمادگی ضد-DPI |
 | `sudo paqet-ir doctor --evade` | بررسی قابلیت‌های سرور (`AF_PACKET`، AES-NI، `eBPF TCX`، Desync، Multi-Path) |
 | `curl -s http://127.0.0.1:19101/metrics` | دریافت متریک‌های Prometheus فقط روی Loopback |
-| `sudo paqet-ir remove <name>` | توقف سرویس، پاک‌سازی کامل محافظ فایروال و حذف فایل کانفیگ |
+| `sudo paqet-ir remove <name>` | حذف **یک تانل مشخص** (توقف سرویس، پاک‌سازی محافظ فایروال و حذف YAML آن تانل) |
+| `sudo paqet-ir uninstall [--dry-run] [--purge] [-y]` | **حذف جراحی کامل از سرور** (توقف همه تانل‌ها و سرویس‌های یتیم، حذف صرفاً قوانین `paqet_ir_*`/`PAQET_IR_*`، فایل سرویس، state و باینری؛ حفظ `/etc/paqet-ir` مگر با `--purge`) |
 
 ---
 
@@ -413,7 +417,7 @@ sudo ./scripts/install.sh
 * **برقراری هندشیک ولی عبور نکردن دیتا:** مطمئن شوید هر دو سرور روی نسخه `v2.0.0` با `transport.engine` یکسان (`v2`) و پروفایل FEC همسان (مثلاً `sudo paqet-ir profile <instance> balanced`) تنظیم شده‌اند.
 * **تست زنده ارتباط و آمادگی ضد-DPI:** از سرور ایران دستور `sudo paqet-ir doctor -c /etc/paqet-ir/<instance>.yaml --live --evade` را اجرا کنید.
 
-#### حذف یک تانل و پاک‌سازی کامل ابزار
+#### حذف یک تانل و پاک‌سازی جراحی کامل از سرور
 
 <div dir="ltr">
 
@@ -421,16 +425,19 @@ sudo ./scripts/install.sh
 # حذف تمیز یک تانل (توقف سرویس، پاک‌سازی محافظ eBPF/nftables و حذف فایل YAML):
 sudo paqet-ir remove edge-eu
 
-# اطمینان از باقی نماندن هیچ جدول paqet_ir_* در nftables:
-sudo nft list tables | grep paqet_ir || echo "Clean"
+# پیش‌نمایش دقیق حذف کامل بدون اعمال تغییر (بدون نیاز به sudo):
+paqet-ir uninstall --dry-run
 
-# حذف کامل باینری و سرویس systemd پس از پاک کردن همه تانل‌ها:
-sudo rm -f /usr/local/bin/paqet-ir /etc/systemd/system/paqet-ir@.service
-sudo systemctl daemon-reload
-sudo rm -rf /etc/paqet-ir /var/lib/paqet-ir
+# حذف جراحی کامل ابزار (فایل‌های /etc/paqet-ir به‌طور پیش‌فرض حفظ می‌شوند؛ فایروال سرور دست‌نخورده می‌ماند):
+sudo paqet-ir uninstall
+
+# حذف جراحی کامل همراه با پاک کردن پوشه /etc/paqet-ir:
+sudo paqet-ir uninstall --purge
 ```
 
 </div>
+
+جزئیات کامل ترتیب ۶-مرحله‌ای پاک‌سازی و پرچم‌ها در [docs/SETUP_GUIDE.fa.md](docs/SETUP_GUIDE.fa.md#remove-vs-uninstall) آمده است.
 
 </details>
 

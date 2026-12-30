@@ -29,6 +29,7 @@ func newRootCmd() *cobra.Command {
 	rootCmd.AddCommand(newTokenCmd())
 	rootCmd.AddCommand(newLogsCmd())
 	rootCmd.AddCommand(newRemoveCmd())
+	rootCmd.AddCommand(newUninstallCmd())
 	rootCmd.AddCommand(newManageCmd())
 
 	return rootCmd

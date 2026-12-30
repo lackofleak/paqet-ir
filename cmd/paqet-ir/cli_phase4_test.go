@@ -63,9 +63,10 @@ func TestRootCmdHasPhase4Subcommands(t *testing.T) {
 		"family":  false,
 		"mode":    false,
 		"token":   false,
-		"logs":    false,
-		"remove":  false,
-		"manage":  false,
+		"logs":      false,
+		"remove":    false,
+		"uninstall": false,
+		"manage":    false,
 	}
 	for _, c := range root.Commands() {
 		if _, ok := want[c.Name()]; ok {

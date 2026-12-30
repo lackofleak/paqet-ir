@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F25C19?style=flat-square" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27+" />
   <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20eBPF%20TCX%20%7C%20nftables-22C55E?style=flat-square&logo=linux&logoColor=white" alt="Platform: Linux | eBPF TCX | nftables" />
-  <a href="https://github.com/lackofleak/paqet-ir/releases/latest"><img src="https://img.shields.io/badge/Release-v2.0.0-161B22?style=flat-square&labelColor=F25C19" alt="Release: v2.0.0" /></a>
+  <a href="https://github.com/lackofleak/paqet-ir/releases/latest"><img src="https://img.shields.io/badge/Release-v2.1.0-161B22?style=flat-square&labelColor=F25C19" alt="Release: v2.1.0" /></a>
 </p>
 
 <p align="center">
@@ -103,7 +103,7 @@ Run on your **Foreign** server (and on your **Iran** server if GitHub is reachab
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lackofleak/paqet-ir/main/scripts/install.sh -o install.sh
-sudo bash install.sh --from-release lackofleak/paqet-ir --version v2.0.0
+sudo bash install.sh --from-release lackofleak/paqet-ir --version v2.1.0
 ```
 
 This verifies the `SHA-256` checksum, installs the standalone pure-Go static binary at `/usr/local/bin/paqet-ir` (**zero `libpcap` dependency**), and registers the hardened `paqet-ir@.service` systemd unit (with `CAP_NET_RAW CAP_NET_ADMIN CAP_BPF CAP_PERFMON`).
@@ -111,7 +111,7 @@ This verifies the `SHA-256` checksum, installs the standalone pure-Go static bin
 <details>
 <summary><strong>GitHub blocked on your Iran server?</strong> Install offline in 30 seconds</summary>
 
-Download `paqet-ir-linux-amd64`, `paqet-ir-linux-amd64.sha256`, and `install.sh` from the [v2.0.0 Release](https://github.com/lackofleak/paqet-ir/releases/tag/v2.0.0) on your Foreign server, copy them to your Iran server via `scp`, then run:
+Download `paqet-ir-linux-amd64`, `paqet-ir-linux-amd64.sha256`, and `install.sh` from the [v2.1.0 Release](https://github.com/lackofleak/paqet-ir/releases/tag/v2.1.0) on your Foreign server, copy them to your Iran server via `scp`, then run:
 
 ```bash
 cd /tmp
@@ -121,24 +121,27 @@ sudo bash /tmp/install.sh --binary /tmp/paqet-ir-linux-amd64
 
 </details>
 
-### 2. Pair the Two Servers with the Wizard
+### 2. Pair the Two Servers with the Interactive Wizard
 
-Always start on your **Foreign** server first — the wizard auto-detects NICs, public IPs, MTUs, and open ports, then generates a single pairing token.
+Always start on your **Foreign** server first — `paqet-ir init` launches an interactive TUI wizard (arrow/`j`/`k` + `1..9` quick-select keys, `Esc` to go back, inline field explanations, bare-port shortcuts like `28001` → `127.0.0.1:28001`, live port collision checks, a Review card with overwrite protection, and an optional direct `systemctl enable --now` prompt at the end). Use `--plain` for the numbered text fallback or `--no-start` to skip service activation.
+
+> [!TIP]
+> Need a full port map diagram, every field's validation rule, or advanced v2 options? See the complete **[Setup Wizard & Uninstall Guide (`docs/SETUP_GUIDE.md`)](docs/SETUP_GUIDE.md)**.
 
 1. **On your Foreign server:**
    ```bash
    sudo paqet-ir init
    ```
-   Choose role **`kharej`**, pick an instance name (e.g. **`edge-eu`**), choose stealth mode (**`auto`** recommended, or **`stateless_psk`** without a cert), set your allowed local backend port (e.g. `127.0.0.1:28001`), and enter your Iran server's IP.
-   At the end, copy the printed **`paqet-ir://...`** token.
+   Choose role **`kharej`**, pick an instance name (e.g. **`edge-eu`**), choose stealth mode (**`auto`** recommended, or **`stateless_psk`** without a cert), set your allowed local backend port (e.g. `28001` → `127.0.0.1:28001`), and enter your Iran server's IP.
+   Confirm the Review card, optionally let the wizard enable & start `paqet-ir@edge-eu.service`, and copy the printed **`paqet-ir://...`** token.
 
 2. **On your Iran server:**
    ```bash
    sudo paqet-ir init
    ```
-   Choose role **`iran`**, paste the **`paqet-ir://...`** token (auto-fills peer IPs, port, PSK, SNI, MTU, and profile), and map your local loopback forward: **`127.0.0.1:18001` → `127.0.0.1:28001`**.
+   Choose role **`iran`**, paste the **`paqet-ir://...`** token (auto-fills peer IPs, port, PSK, SNI, MTU with Min-MTU Safeguard, and profile), and map your local loopback forward: **`18001` → `28001`** (`127.0.0.1:18001` → `127.0.0.1:28001`).
 
-3. **Start the tunnel on BOTH servers:**
+3. **Verify or start the tunnel on BOTH servers** *(if you skipped the wizard's start prompt or passed `--no-start`)*:
    ```bash
    sudo systemctl enable --now paqet-ir@edge-eu.service
    ```
@@ -210,6 +213,7 @@ For scripting, monitoring, or quick checks, every operation is also available vi
 
 | Command | Purpose |
 | :--- | :--- |
+| `sudo paqet-ir init [--plain] [--no-start]` | Launch interactive TUI setup wizard (or numbered text fallback) for Kharej/Iran; see [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md) |
 | `sudo paqet-ir manage` | Open the interactive full-screen TUI dashboard with live battle telemetry |
 | `sudo paqet-ir list` | List all configured instances and live health summary |
 | `sudo paqet-ir status <name> [--watch\|--json]` | Inspect live status, BtlBw, SRTT, cipher, desync, multi-path & RST counters |
@@ -219,7 +223,8 @@ For scripting, monitoring, or quick checks, every operation is also available vi
 | `sudo paqet-ir doctor -c <config> [--live] [--evade]` | Validate config, MTU, firewall, live peer reachability & evasion readiness |
 | `sudo paqet-ir doctor --evade` | Host-level check for `AF_PACKET`, AES-NI, `eBPF TCX`, desync & multi-path |
 | `curl -s http://127.0.0.1:19101/metrics` | Scrape loopback-only Prometheus telemetry (`paqet_ir_*` metrics) |
-| `sudo paqet-ir remove <name>` | Cleanly stop service, delete firewall guard, and remove config |
+| `sudo paqet-ir remove <name>` | Remove a **single tunnel** (stops its service, removes its firewall guard, deletes its YAML) |
+| `sudo paqet-ir uninstall [--dry-run] [--purge] [-y]` | **Full surgical host removal** (stops all instances & orphans, deletes only `paqet_ir_*`/`PAQET_IR_*` rules, template unit, state & binary; keeps `/etc/paqet-ir` unless `--purge`) |
 
 ---
 
@@ -351,20 +356,23 @@ sudo ./scripts/install.sh
 * **Handshake succeeds, no data flows:** Ensure both servers run `v2.0.0` with matching `transport.engine` (`v2`) and matching FEC profile (e.g. `sudo paqet-ir profile <instance> balanced`).
 * **End-to-end live check:** Run `sudo paqet-ir doctor -c /etc/paqet-ir/<instance>.yaml --live --evade` from the Iran server.
 
-#### Clean Removal &amp; Full Uninstall
+#### Clean Removal &amp; Full Surgical Uninstall
 
 ```bash
 # Remove a single tunnel cleanly (stops service, detaches eBPF/nftables guard & deletes YAML):
 sudo paqet-ir remove edge-eu
 
-# Confirm zero leftover nftables tables:
-sudo nft list tables | grep paqet_ir || echo "Clean"
+# Preview full surgical host uninstall without making changes (no sudo needed):
+paqet-ir uninstall --dry-run
 
-# Full uninstall after removing all instances:
-sudo rm -f /usr/local/bin/paqet-ir /etc/systemd/system/paqet-ir@.service
-sudo systemctl daemon-reload
-sudo rm -rf /etc/paqet-ir /var/lib/paqet-ir
+# Full surgical uninstall (keeps /etc/paqet-ir configs by default; host firewalls untouched):
+sudo paqet-ir uninstall
+
+# Full surgical uninstall INCLUDING deleting /etc/paqet-ir configs:
+sudo paqet-ir uninstall --purge
 ```
+
+See [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md#7-removing-instances-vs-full-surgical-uninstall) for the exact 6-step surgical cleanup order and all flags.
 
 </details>
 

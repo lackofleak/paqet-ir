@@ -22,13 +22,17 @@ import (
 )
 
 type fakeSystemd struct {
-	mu         sync.Mutex
-	available  bool
-	states     map[string]string
-	actions    []string
-	logsOutput string
-	restartErr error
-	disableErr error
+	mu              sync.Mutex
+	available       bool
+	states          map[string]string
+	units           []string
+	actions         []string
+	logsOutput      string
+	restartErr      error
+	disableErr      error
+	listUnitsErr    error
+	daemonReloadErr error
+	resetFailedErr  error
 }
 
 func newFakeSystemd(available bool) *fakeSystemd {
@@ -101,6 +105,41 @@ func (f *fakeSystemd) Logs(_ context.Context, unit string, lines int, follow boo
 	f.mu.Unlock()
 	if out != nil && text != "" {
 		_, _ = io.WriteString(out, text)
+	}
+	return nil
+}
+
+func (f *fakeSystemd) ListUnits(_ context.Context, pattern string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actions = append(f.actions, "list-units:"+pattern)
+	if f.listUnitsErr != nil {
+		return nil, f.listUnitsErr
+	}
+	if !f.available {
+		return nil, nil
+	}
+	out := make([]string, len(f.units))
+	copy(out, f.units)
+	return out, nil
+}
+
+func (f *fakeSystemd) DaemonReload(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actions = append(f.actions, "daemon-reload")
+	return f.daemonReloadErr
+}
+
+func (f *fakeSystemd) ResetFailed(_ context.Context, pattern string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actions = append(f.actions, "reset-failed:"+pattern)
+	if f.resetFailedErr != nil {
+		if isBenignSystemdNotFound(f.resetFailedErr) {
+			return nil
+		}
+		return f.resetFailedErr
 	}
 	return nil
 }
