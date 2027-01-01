@@ -853,7 +853,40 @@ func (m *PoolManager) ensureOneSession(ctx context.Context) (*StealthSession, er
 		m.mu.Unlock()
 
 		fam := m.failover.ActiveFamily()
-		ms, err := m.dialManagedSession(ctx, fam)
+		altFam := m.failover.AlternateFamily(fam)
+
+		// When dual-stack fallback is available and the caller set a deadline,
+		// reserve half the remaining budget so a timed-out active family cannot
+		// starve the alternate family fallback within the same wake attempt.
+		firstCtx := ctx
+		var firstCancel context.CancelFunc
+		if altFam != "" {
+			if dl, ok := ctx.Deadline(); ok {
+				if rem := time.Until(dl); rem >= 2*time.Second {
+					firstCtx, firstCancel = context.WithTimeout(ctx, rem/2)
+				}
+			}
+		}
+		ms, err := m.dialManagedSession(firstCtx, fam)
+		if firstCancel != nil {
+			firstCancel()
+		}
+
+		dialedFam := fam
+		usedFallback := false
+		if err != nil && altFam != "" && ctx.Err() == nil && !m.closed.Load() {
+			m.failover.ReportFailure(fam)
+			altMS, altErr := m.dialManagedSession(ctx, altFam)
+			if altErr == nil {
+				ms = altMS
+				err = nil
+				dialedFam = altFam
+				usedFallback = true
+			} else {
+				err = altErr
+				dialedFam = altFam
+			}
+		}
 
 		m.mu.Lock()
 		m.inFlightDials--
@@ -864,7 +897,7 @@ func (m *PoolManager) ensureOneSession(ctx context.Context) (*StealthSession, er
 		if err != nil {
 			m.recordDialFailureLocked()
 			m.mu.Unlock()
-			m.failover.ReportFailure(fam)
+			m.failover.ReportFailure(dialedFam)
 			return nil, err
 		}
 		if m.closed.Load() {
@@ -877,7 +910,10 @@ func (m *PoolManager) ensureOneSession(ctx context.Context) (*StealthSession, er
 		m.sessions = append(m.sessions, ms)
 		m.mu.Unlock()
 
-		m.failover.ReportSuccess(fam)
+		if usedFallback {
+			m.failover.SwitchImmediate(dialedFam)
+		}
+		m.failover.ReportSuccess(dialedFam)
 		m.signalMaint()
 		return ms.sess, nil
 	}
@@ -1239,6 +1275,10 @@ func (m *PoolManager) handleIdleClose() {
 	m.backoffFailures = 0
 	m.nextDialAt = time.Time{}
 	m.mu.Unlock()
+
+	// Reset dual-stack failover back to preferred on deep idle sleep (0 packets
+	// emitted) so the next wake never remains wedged on a dead backup family.
+	m.failover.ResetToPreferred()
 
 	for _, s := range toClose {
 		m.recordClosedSessionStats(s)
@@ -1608,13 +1648,31 @@ func (m *PoolManager) clearRotating(ms *managedSession) {
 func (m *PoolManager) dialReplacementSession(ctx context.Context) {
 	fam := m.failover.ActiveFamily()
 	ms, err := m.dialManagedSession(ctx, fam)
+	dialedFam := fam
+	usedFallback := false
+
+	if err != nil && ctx.Err() == nil && !m.closed.Load() && !m.idle.IsSleeping() {
+		if altFam := m.failover.AlternateFamily(fam); altFam != "" && (fam == m.failover.BackupFamily() || m.sessionCount() == 0) {
+			m.failover.ReportFailure(fam)
+			altMS, altErr := m.dialManagedSession(ctx, altFam)
+			if altErr == nil {
+				ms = altMS
+				err = nil
+				dialedFam = altFam
+				usedFallback = true
+			} else {
+				err = altErr
+				dialedFam = altFam
+			}
+		}
+	}
 
 	m.mu.Lock()
 	m.inFlightDials--
 	if err != nil {
 		m.recordDialFailureLocked()
 		m.mu.Unlock()
-		m.failover.ReportFailure(fam)
+		m.failover.ReportFailure(dialedFam)
 		m.signalMaint()
 		return
 	}
@@ -1628,7 +1686,10 @@ func (m *PoolManager) dialReplacementSession(ctx context.Context) {
 	m.sessions = append(m.sessions, ms)
 	m.mu.Unlock()
 
-	m.failover.ReportSuccess(fam)
+	if usedFallback {
+		m.failover.SwitchImmediate(dialedFam)
+	}
+	m.failover.ReportSuccess(dialedFam)
 	m.signalMaint()
 }
 

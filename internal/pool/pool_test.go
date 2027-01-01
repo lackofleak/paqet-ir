@@ -1355,3 +1355,118 @@ func TestSubflowAutoStealthPreservedAcrossFamilies(t *testing.T) {
 		t.Fatal("timed out waiting for secondary IPv4 DialSubflow request")
 	}
 }
+
+func TestIdleWake_FailoverDeadBackupFallsBackToPreferred(t *testing.T) {
+	psk := make([]byte, tls13.PSKLen)
+	_, _ = rand.Read(psk)
+	iranCfg, kharejCfg := newTestPairConfigs(t, "idle-failover.example.test", psk)
+	iranCfg.Network.Mode = irconfig.ModeDual
+	iranCfg.Network.PreferIPv6 = irconfig.BoolPtr(true)
+	iranCfg.Stealth.Idle.ZeroChatter = irconfig.BoolPtr(true)
+	iranCfg.Stealth.Idle.IdleCloseMin = irconfig.D(60 * time.Millisecond)
+	iranCfg.Stealth.Idle.IdleCloseMax = irconfig.D(60 * time.Millisecond)
+	iranCfg.Pool.Sessions = 1
+
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	kharejCfg.AllowedTargets = []string{echoLn.Addr().String()}
+
+	_, _, baseDialer, _, _ := startTestServerAndDialer(t, iranCfg, kharejCfg, ServerOptions{})
+
+	// Simulate an L4-blocked IPv4 backup while IPv6 preferred is healthy.
+	var ipv4Attempts atomic.Int64
+	var ipv6Attempts atomic.Int64
+	blockingDialer := SessionDialerFunc(func(ctx context.Context, req DialRequest) (*StealthSession, error) {
+		if req.Family == FamilyIPv4 {
+			ipv4Attempts.Add(1)
+			return nil, errors.New("simulated ipv4 L4 drop")
+		}
+		ipv6Attempts.Add(1)
+		return baseDialer.DialSession(ctx, req)
+	})
+
+	pm, err := NewPoolManager(iranCfg, PoolManagerOptions{
+		Dialer:            blockingDialer,
+		DialTimeout:       2 * time.Second,
+		StreamOpenTimeout: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewPoolManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := pm.Start(ctx); err != nil {
+		t.Fatalf("pm.Start: %v", err)
+	}
+	defer pm.Close()
+
+	// Case 1: Pool is idle_sleeping AND wedged in failed_over on dead ipv4.
+	// Waking via OpenStream MUST fall back immediately to ipv6 and recover FailoverController.
+	pm.failover.ReportStall(FamilyIPv6)
+	if pm.failover.ActiveFamily() != FamilyIPv4 || !pm.idle.IsSleeping() {
+		t.Fatalf("precondition failed: active=%s sleeping=%v", pm.failover.ActiveFamily(), pm.idle.IsSleeping())
+	}
+
+	c1, err := pm.OpenStream(ctx, irconfig.ProtoTCP, echoLn.Addr().String())
+	if err != nil {
+		t.Fatalf("OpenStream from failed_over+idle must succeed via ipv6 fallback: %v", err)
+	}
+	msg := []byte("wake-ok")
+	if _, err := c1.Write(msg); err != nil {
+		t.Fatalf("c1.Write: %v", err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(c1, got); err != nil {
+		t.Fatalf("c1.ReadFull: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("echo mismatch: got %q want %q", got, msg)
+	}
+	_ = c1.Close()
+
+	if pm.failover.ActiveFamily() != FamilyIPv6 || pm.failover.State() != FailoverStatePreferredActive {
+		t.Fatalf("expected failover recovered to ipv6/preferred_active, got %s/%s", pm.failover.ActiveFamily(), pm.failover.State())
+	}
+	if ipv4Attempts.Load() == 0 || ipv6Attempts.Load() == 0 {
+		t.Fatalf("expected fallback path ipv4->ipv6, got ipv4=%d ipv6=%d", ipv4Attempts.Load(), ipv6Attempts.Load())
+	}
+
+	// Case 2: Fail over to dead ipv4 again, then let idle close put pool to sleep.
+	// handleIdleClose must reset failover back to preferred (ipv6) so next wake dials ipv6 directly.
+	pm.failover.ReportStall(FamilyIPv6)
+	deadline := time.Now().Add(2 * time.Second)
+	for (!pm.idle.IsSleeping() || pm.sessionCount() > 0 || pm.failover.ActiveFamily() != FamilyIPv6) && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !pm.idle.IsSleeping() {
+		t.Fatal("expected pool to re-enter idle_sleeping after IdleCloseMin")
+	}
+	if pm.failover.ActiveFamily() != FamilyIPv6 || pm.failover.State() != FailoverStatePreferredActive {
+		t.Fatalf("expected handleIdleClose to reset failover to ipv6/preferred_active, got %s/%s", pm.failover.ActiveFamily(), pm.failover.State())
+	}
+
+	v4Before := ipv4Attempts.Load()
+	c2, err := pm.OpenStream(ctx, irconfig.ProtoTCP, echoLn.Addr().String())
+	if err != nil {
+		t.Fatalf("second post-idle OpenStream failed: %v", err)
+	}
+	_ = c2.Close()
+	if ipv4Attempts.Load() != v4Before {
+		t.Fatalf("expected direct ipv6 wake after idle reset (no wasted ipv4 dial), ipv4 attempts rose %d -> %d", v4Before, ipv4Attempts.Load())
+	}
+}

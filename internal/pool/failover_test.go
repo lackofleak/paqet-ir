@@ -259,5 +259,52 @@ func TestFailover_SingleStackModes(t *testing.T) {
 		if fc.ActiveFamily() != tc.expect || fc.State() != FailoverStateSingleStack {
 			t.Fatalf("single-stack mode=%s unexpectedly changed: family=%s state=%s", tc.mode, fc.ActiveFamily(), fc.State())
 		}
+		if alt := fc.AlternateFamily(tc.expect); alt != "" {
+			t.Fatalf("single-stack mode=%s expected empty AlternateFamily, got %q", tc.mode, alt)
+		}
+	}
+}
+
+func TestFailover_AlternateResetAndSwitchImmediate(t *testing.T) {
+	clk := newFakeClock(time.Now())
+	var switches []string
+
+	fc := NewFailoverController(FailoverOptions{
+		Mode:            irconfig.ModeDual,
+		PreferIPv6:      true,
+		ProbeInterval:   5 * time.Second,
+		DownThreshold:   2,
+		RecoverCooldown: 60 * time.Second,
+		Clock:           clk,
+		OnSwitch:        func(f string) { switches = append(switches, f) },
+	})
+
+	if fc.AlternateFamily(FamilyIPv6) != FamilyIPv4 || fc.AlternateFamily(FamilyIPv4) != FamilyIPv6 {
+		t.Fatalf("unexpected AlternateFamily mapping")
+	}
+
+	// Fail over to backup (ipv4).
+	fc.ReportStall(FamilyIPv6)
+	if fc.ActiveFamily() != FamilyIPv4 || fc.State() != FailoverStateFailedOver {
+		t.Fatalf("expected failed_over on ipv4, got family=%s state=%s", fc.ActiveFamily(), fc.State())
+	}
+
+	// ResetToPreferred (used on idle sleep) restores preferred without firing OnSwitch.
+	fc.ResetToPreferred()
+	if fc.ActiveFamily() != FamilyIPv6 || fc.State() != FailoverStatePreferredActive {
+		t.Fatalf("expected preferred_active on ipv6 after ResetToPreferred, got family=%s state=%s", fc.ActiveFamily(), fc.State())
+	}
+	if len(switches) != 1 {
+		t.Fatalf("ResetToPreferred must not emit OnSwitch; got %v", switches)
+	}
+
+	// Fail over again, then SwitchImmediate back to ipv6 fires OnSwitch(ipv6).
+	fc.ReportStall(FamilyIPv6)
+	fc.SwitchImmediate(FamilyIPv6)
+	if fc.ActiveFamily() != FamilyIPv6 || fc.State() != FailoverStatePreferredActive {
+		t.Fatalf("expected preferred_active after SwitchImmediate(ipv6), got family=%s state=%s", fc.ActiveFamily(), fc.State())
+	}
+	if len(switches) != 3 || switches[2] != FamilyIPv6 {
+		t.Fatalf("unexpected OnSwitch sequence: %v", switches)
 	}
 }

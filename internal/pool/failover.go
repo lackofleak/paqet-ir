@@ -187,6 +187,75 @@ func (f *FailoverController) BackupFamily() string {
 	return f.backup
 }
 
+// AlternateFamily returns the other configured address family in dual-stack mode,
+// or "" in single-stack mode.
+func (f *FailoverController) AlternateFamily(family string) string {
+	if f.mode != irconfig.ModeDual {
+		return ""
+	}
+	if family == f.preferred {
+		return f.backup
+	}
+	if family == f.backup {
+		return f.preferred
+	}
+	return ""
+}
+
+// ResetToPreferred resets dual-stack failover state back to the preferred family
+// without emitting probes or onSwitch callbacks (used on zero-chatter idle sleep
+// so the next wake always starts from the preferred family).
+func (f *FailoverController) ResetToPreferred() {
+	if f.mode != irconfig.ModeDual {
+		return
+	}
+	f.mu.Lock()
+	f.active = f.preferred
+	f.state = FailoverStatePreferredActive
+	f.consecFails = 0
+	f.failedOverAt = time.Time{}
+	f.recoverSince = time.Time{}
+	f.mu.Unlock()
+}
+
+// SwitchImmediate transitions dual-stack failover state directly to targetFamily
+// (e.g., when a fallback dial on the alternate family succeeds while the active
+// family failed). Fires OnSwitch only if the active family actually changed.
+func (f *FailoverController) SwitchImmediate(targetFamily string) {
+	if f.mode != irconfig.ModeDual {
+		return
+	}
+	now := f.clock.Now()
+	var switchedTo string
+
+	f.mu.Lock()
+	switch targetFamily {
+	case f.preferred:
+		if f.active != f.preferred {
+			switchedTo = f.preferred
+		}
+		f.active = f.preferred
+		f.state = FailoverStatePreferredActive
+		f.consecFails = 0
+		f.failedOverAt = time.Time{}
+		f.recoverSince = time.Time{}
+	case f.backup:
+		if f.active != f.backup {
+			switchedTo = f.backup
+		}
+		f.active = f.backup
+		f.state = FailoverStateFailedOver
+		f.consecFails = 0
+		f.failedOverAt = now
+		f.recoverSince = time.Time{}
+	}
+	f.mu.Unlock()
+
+	if switchedTo != "" && f.onSwitch != nil {
+		f.onSwitch(switchedTo)
+	}
+}
+
 // State returns the current failover state ("preferred_active", "failed_over",
 // "recovering", or "single_stack").
 func (f *FailoverController) State() string {

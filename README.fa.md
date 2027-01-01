@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F25C19?style=flat-square" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27+" />
   <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20eBPF%20TCX%20%7C%20nftables-22C55E?style=flat-square&logo=linux&logoColor=white" alt="Platform: Linux | eBPF TCX | nftables" />
-  <a href="https://github.com/lackofleak/paqet-ir/releases/latest"><img src="https://img.shields.io/badge/Release-v2.1.2-161B22?style=flat-square&labelColor=F25C19" alt="Release: v2.1.2" /></a>
+  <a href="https://github.com/lackofleak/paqet-ir/releases/latest"><img src="https://img.shields.io/badge/Release-v2.1.3-161B22?style=flat-square&labelColor=F25C19" alt="Release: v2.1.3" /></a>
 </p>
 
 <p align="center" dir="rtl">
@@ -109,7 +109,7 @@ Users ──▶ Iran Server (3x-ui / Marzban / Xray) ──▶ [ paqet-ir v2 Raw
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lackofleak/paqet-ir/main/scripts/install.sh -o install.sh
-sudo bash install.sh --from-release lackofleak/paqet-ir --version v2.1.2
+sudo bash install.sh --from-release lackofleak/paqet-ir --version v2.1.3
 ```
 
 </div>
@@ -119,7 +119,7 @@ sudo bash install.sh --from-release lackofleak/paqet-ir --version v2.1.2
 <details dir="rtl">
 <summary><strong>گیت‌هاب روی سرور ایران باز نمی‌شود؟</strong> روش نصب آفلاین در ۳۰ ثانیه</summary>
 
-فایل‌های `paqet-ir-linux-amd64`، `paqet-ir-linux-amd64.sha256` و `install.sh` را از [صفحه ریلیز v2.1.2](https://github.com/lackofleak/paqet-ir/releases/tag/v2.1.2) روی سرور خارج دانلود کنید، با `scp` به سرور ایران بفرستید و اجرا کنید:
+فایل‌های `paqet-ir-linux-amd64`، `paqet-ir-linux-amd64.sha256` و `install.sh` را از [صفحه ریلیز v2.1.3](https://github.com/lackofleak/paqet-ir/releases/tag/v2.1.3) روی سرور خارج دانلود کنید، با `scp` به سرور ایران بفرستید و اجرا کنید:
 
 <div dir="ltr">
 
